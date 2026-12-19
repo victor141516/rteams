@@ -4,9 +4,35 @@
 use std::collections::HashMap;
 
 use crate::auth::Account;
-use crate::backend::{Backend, Command, Event};
+use crate::backend::{Backend, Command, Event, Image};
+use crate::html::{Mention, Reply};
 use crate::images::RemoteImages;
-use crate::model::{Chat, ChatKind, Delivery, Message, User};
+use crate::model::{Activity, Chat, ChatKind, Delivery, Message, User};
+use crate::teams::api::{Outgoing, Presence};
+
+/// Which app of the rail is open.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum App {
+    #[default]
+    Chat,
+    Activity,
+}
+
+/// Starting a chat: the person being looked for, and who was picked.
+#[derive(Default)]
+pub struct NewChat {
+    pub query: String,
+    /// The query the results are for.
+    pub searched: String,
+    pub results: Vec<User>,
+    pub picked: Option<User>,
+}
+
+/// Images picked to send, and the chat they go to.
+type Picked = (String, Vec<std::path::PathBuf>);
+
+/// How often the people in your chats' availability is asked again.
+const PRESENCE_EVERY: f64 = 60.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -58,6 +84,23 @@ pub struct State {
     pub notice: Option<(String, f64)>,
     pub favorites_open: bool,
     pub chats_open: bool,
+    pub app: App,
+    pub activity: Vec<Activity>,
+    pub activity_loaded: bool,
+    pub presence: HashMap<String, Presence>,
+    /// The chat being started, shown instead of an open chat.
+    pub new_chat: Option<NewChat>,
+    /// The message the composer of a chat answers.
+    pub replying: HashMap<String, Reply>,
+    /// The people picked from the composer's `@` list, per chat.
+    pub mentions: HashMap<String, Vec<Mention>>,
+    /// The chat marked unread while open: it stays unread until opened
+    /// again.
+    marked_unread: Option<String>,
+    /// Images picked in the file dialog (which runs on its own thread), and
+    /// the chat they go to.
+    picked: (std::sync::mpsc::Sender<Picked>, std::sync::mpsc::Receiver<Picked>),
+    presence_at: f64,
     /// When you last told the open chat you were typing.
     typing_sent: f64,
     /// Whether the window has the focus (messages arriving in the open
@@ -85,6 +128,16 @@ impl State {
             notice: None,
             favorites_open: true,
             chats_open: true,
+            app: App::Chat,
+            activity: Vec::new(),
+            activity_loaded: false,
+            presence: HashMap::new(),
+            new_chat: None,
+            replying: HashMap::new(),
+            mentions: HashMap::new(),
+            marked_unread: None,
+            picked: std::sync::mpsc::channel(),
+            presence_at: f64::NEG_INFINITY,
             typing_sent: 0.0,
             focused: true,
             now: 0.0,
@@ -98,6 +151,11 @@ impl State {
         while let Ok(event) = self.backend.events.try_recv() {
             self.event(event, images);
         }
+        while let Ok((chat, paths)) = self.picked.1.try_recv() {
+            for path in paths {
+                self.send_image(&chat, &path);
+            }
+        }
         // What is on screen while the window has the focus is read.
         if self.focused
             && let Some(chat) = self.current.clone()
@@ -105,6 +163,11 @@ impl State {
             self.mark_read(&chat);
         }
         let now = self.now;
+        if self.status == Status::Ready && now - self.presence_at > PRESENCE_EVERY {
+            self.presence_at = now;
+            self.ask_presence();
+        }
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(PRESENCE_EVERY));
         self.typing.retain(|_, (_, until)| *until > now);
         if let Some(until) = self.typing.values().map(|(_, until)| *until).reduce(f64::min) {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64((until - now).max(0.1)));
@@ -181,6 +244,42 @@ impl State {
                     message.id = id;
                     message.delivery = Delivery::Sent;
                 }
+            }
+            Event::ChatStarted { mri, chat, client_id, id } => {
+                // The first message moves from the chat being started to the
+                // chat it made, which opens.
+                let mut history = self.histories.remove(&format!("new:{mri}")).unwrap_or_default();
+                if let Some(message) = history.messages.iter_mut().find(|m| m.client_id == client_id) {
+                    message.id = id;
+                    message.delivery = Delivery::Sent;
+                }
+                history.loaded = true;
+                self.histories.insert(chat.clone(), history);
+                if self.new_chat.as_ref().and_then(|n| n.picked.as_ref()).is_some_and(|user| user.mri == mri) {
+                    self.new_chat = None;
+                    self.current = Some(chat);
+                }
+            }
+            Event::SearchResults { query, users } => {
+                if let Some(new_chat) = self.new_chat.as_mut()
+                    && new_chat.query.trim() == query
+                {
+                    new_chat.searched = query;
+                    new_chat.results = users.into_iter().filter(|user| user.mri != self.me.mri).collect();
+                }
+            }
+            Event::Presence(entries) => self.presence.extend(entries),
+            Event::Activity(items) => {
+                self.activity = items;
+                self.activity.sort_by_key(|item| std::cmp::Reverse(item.time));
+                self.activity_loaded = true;
+                let people: Vec<String> = self.activity.iter().map(|item| item.from.clone()).collect();
+                self.want_users(people);
+            }
+            Event::ActivityItem(item) => {
+                self.want_users(vec![item.from.clone()]);
+                self.activity.retain(|old| old.id != item.id);
+                self.activity.insert(0, item);
             }
             Event::SendFailed { chat, client_id, error } => {
                 if let Some(history) = self.histories.get_mut(&chat)
@@ -293,7 +392,10 @@ impl State {
 
     pub fn open(&mut self, chat: &str) {
         self.current = Some(chat.to_owned());
+        self.app = App::Chat;
+        self.new_chat = None;
         self.editing = None;
+        self.marked_unread = None;
         let history = self.histories.entry(chat.to_owned()).or_default();
         if !history.loading {
             history.loading = true;
@@ -319,6 +421,9 @@ impl State {
 
     /// Marks the chat read up to its newest message (once it has loaded).
     fn mark_read(&mut self, chat: &str) {
+        if self.marked_unread.as_deref() == Some(chat) {
+            return;
+        }
         let Some(entry) = self.chats.iter_mut().find(|c| c.id == chat) else { return };
         let newest = self
             .histories
@@ -335,7 +440,275 @@ impl State {
                 id: newest.id.clone(),
                 client_id: newest.client_id.clone(),
             });
+            if was_unread {
+                // A "Mark as unread" from Teams leaves a bookmark.
+                self.backend.send(Command::Bookmark {
+                    chat: chat.to_owned(),
+                    from: None,
+                });
+            }
         }
+    }
+
+    /// "Mark as unread": from the message `from` on, or from the newest.
+    pub fn mark_unread(&mut self, chat: &str, from: Option<&str>) {
+        let history = self.histories.get(chat);
+        let message = match from {
+            Some(id) => history.and_then(|h| h.messages.iter().find(|m| m.id == id)),
+            None => history.and_then(|h| h.messages.iter().rev().find(|m| m.delivery == Delivery::Sent)),
+        };
+        let bookmark = match message {
+            Some(message) => (message.id.clone(), message.client_id.clone()),
+            None => match self.chat(chat).and_then(|c| c.last.as_ref()) {
+                Some(last) => (last.time.to_string(), String::new()),
+                None => return,
+            },
+        };
+        if let Some(entry) = self.chats.iter_mut().find(|c| c.id == chat) {
+            entry.read = false;
+        }
+        if self.current.as_deref() == Some(chat) {
+            self.marked_unread = Some(chat.to_owned());
+        }
+        self.backend.send(Command::Bookmark {
+            chat: chat.to_owned(),
+            from: Some(bookmark),
+        });
+    }
+
+    /// "Mark as read" from the chat's menu.
+    pub fn mark_read_now(&mut self, chat: &str) {
+        if self.marked_unread.as_deref() == Some(chat) {
+            self.marked_unread = None;
+        }
+        if self.histories.get(chat).is_some_and(|h| h.loaded) {
+            self.mark_read(chat);
+        } else if let Some(entry) = self.chats.iter_mut().find(|c| c.id == chat) {
+            entry.read = true;
+            self.backend.send(Command::Bookmark {
+                chat: chat.to_owned(),
+                from: None,
+            });
+        }
+    }
+
+    pub fn set_favorite(&mut self, chat: &str, favorite: bool) {
+        if let Some(entry) = self.chats.iter_mut().find(|c| c.id == chat) {
+            entry.favorite = favorite;
+        }
+        self.backend.send(Command::Favorite {
+            chat: chat.to_owned(),
+            add: favorite,
+        });
+    }
+
+    pub fn set_muted(&mut self, chat: &str, muted: bool) {
+        if let Some(entry) = self.chats.iter_mut().find(|c| c.id == chat) {
+            entry.muted = muted;
+        }
+        self.backend.send(Command::Mute {
+            chat: chat.to_owned(),
+            muted,
+        });
+    }
+
+    /// Asks for the availability of the people in your chats.
+    fn ask_presence(&self) {
+        let mut people: Vec<String> = self
+            .chats
+            .iter()
+            .filter(|chat| !chat.hidden)
+            .flat_map(|chat| chat.members.iter().cloned())
+            .collect();
+        people.push(self.me.mri.clone());
+        people.sort();
+        people.dedup();
+        people.retain(|mri| mri.starts_with("8:"));
+        if !people.is_empty() {
+            self.backend.send(Command::Presence(people));
+        }
+    }
+
+    pub fn open_activity(&mut self) {
+        self.app = App::Activity;
+        if !self.activity_loaded {
+            self.backend.send(Command::Activity);
+        }
+    }
+
+    /// Starts a chat: the To field and its search.
+    pub fn start_new_chat(&mut self) {
+        self.app = App::Chat;
+        self.new_chat = Some(NewChat::default());
+    }
+
+    /// Looks for people as the To field changes.
+    pub fn search_people(&mut self) {
+        let Some(new_chat) = self.new_chat.as_ref() else { return };
+        let query = new_chat.query.trim().to_owned();
+        if query.chars().count() >= 2 && query != new_chat.searched {
+            self.backend.send(Command::SearchUsers(query));
+        }
+    }
+
+    /// Picks someone in the To field: their chat opens when you have one.
+    pub fn pick_person(&mut self, user: User) {
+        self.users.entry(user.mri.clone()).or_insert_with(|| user.clone());
+        let existing = self
+            .chats
+            .iter()
+            .find(|chat| chat.kind == ChatKind::OneOnOne && chat.members.contains(&user.mri))
+            .map(|chat| chat.id.clone());
+        match existing {
+            Some(chat) => {
+                self.new_chat = None;
+                self.open(&chat);
+            }
+            None => {
+                if let Some(new_chat) = self.new_chat.as_mut() {
+                    new_chat.picked = Some(user);
+                    new_chat.results.clear();
+                }
+            }
+        }
+    }
+
+    /// The chat being started's first message.
+    pub fn send_first(&mut self, text: &str) {
+        let Some(user) = self.new_chat.as_ref().and_then(|n| n.picked.clone()) else { return };
+        let key = format!("new:{}", user.mri);
+        let (message, outgoing) = self.outgoing(&key, text);
+        self.histories.entry(key).or_default().messages.push(message.clone());
+        self.backend.send(Command::StartChat {
+            mri: user.mri,
+            outgoing,
+            client_id: message.client_id,
+        });
+    }
+
+    /// Answers `id` from the composer of `chat`.
+    pub fn reply_to(&mut self, chat: &str, id: &str) {
+        let Some(message) = self.histories.get(chat).and_then(|h| h.messages.iter().find(|m| m.id == id)) else {
+            return;
+        };
+        let crate::model::Body::Rich(blocks) = &message.body else { return };
+        let mut preview = blocks
+            .iter()
+            .filter(|block| !matches!(block, crate::html::Block::Reply(_)))
+            .map(crate::html::plain_block)
+            .collect::<Vec<_>>()
+            .join(" ")
+            .trim()
+            .to_owned();
+        if preview.is_empty() {
+            // Teams quotes a picture alone as "Image".
+            preview = "Image".to_owned();
+        }
+        let name = match self.users.get(&message.from) {
+            Some(user) => user.display_name.clone(),
+            None => message.name.clone(),
+        };
+        self.replying.insert(
+            chat.to_owned(),
+            Reply {
+                id: message.id.clone(),
+                name,
+                mri: message.from.clone(),
+                time: message.time,
+                preview: preview.chars().take(200).collect(),
+            },
+        );
+    }
+
+    /// Opens the file dialog for images to send to `chat`.
+    pub fn pick_images(&self, ctx: &egui::Context, chat: &str) {
+        let sender = self.picked.0.clone();
+        let ctx = ctx.clone();
+        let chat = chat.to_owned();
+        std::thread::spawn(move || {
+            if let Some(paths) = rfd::FileDialog::new()
+                .set_title("Send images")
+                .add_filter("Images", &["png", "jpg", "jpeg", "gif", "webp", "bmp"])
+                .pick_files()
+            {
+                let _ = sender.send((chat, paths));
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    /// Sends an image file (answering the message being replied to).
+    pub fn send_image(&mut self, chat: &str, path: &std::path::Path) {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.notice = Some((format!("Couldn't read {}: {error}", path.display()), self.now));
+                return;
+            }
+        };
+        let (width, height) = match image::ImageReader::new(std::io::Cursor::new(&bytes))
+            .with_guessed_format()
+            .ok()
+            .and_then(|reader| reader.into_dimensions().ok())
+        {
+            Some(size) => size,
+            None => {
+                self.notice = Some((format!("{} isn't an image rteams can send", path.display()), self.now));
+                return;
+            }
+        };
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "image.png".into());
+        let (mut message, outgoing) = self.outgoing(chat, "");
+        if let crate::model::Body::Rich(blocks) = &mut message.body {
+            blocks.insert(0, crate::html::Block::Paragraph(vec![crate::html::Span {
+                text: format!("Sending {name}…"),
+                style: crate::html::Style { italic: true, ..Default::default() },
+            }]));
+        }
+        if let Some(entry) = self.chats.iter_mut().find(|c| c.id == chat) {
+            entry.bump(&message);
+        }
+        self.histories.entry(chat.to_owned()).or_default().messages.push(message.clone());
+        self.backend.send(Command::SendImage {
+            chat: chat.to_owned(),
+            outgoing,
+            client_id: message.client_id,
+            image: Image { name, bytes, width, height },
+        });
+    }
+
+    /// A message from the composer of `chat`, with its reply and mentions,
+    /// as shown while it is sent and as the service takes it.
+    fn outgoing(&mut self, chat: &str, text: &str) -> (Message, Outgoing) {
+        let reply = self.replying.remove(chat);
+        let mentions: Vec<Mention> = self
+            .mentions
+            .remove(chat)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|mention| text.contains(&format!("@{}", mention.name)))
+            .collect();
+        let html = crate::html::compose_with(text.trim(), reply.as_ref(), &mentions);
+        let now = chrono::Utc::now().timestamp_millis();
+        let client_id = format!("{now}{}", now % 997);
+        let message = Message {
+            id: client_id.clone(),
+            client_id,
+            from: self.me.mri.clone(),
+            name: self.me.display_name.clone(),
+            time: now,
+            edited: None,
+            body: crate::model::Body::Rich(crate::html::parse(&html)),
+            reactions: Vec::new(),
+            files: Vec::new(),
+            delivery: Delivery::Sending,
+        };
+        let outgoing = Outgoing {
+            mentions: if mentions.is_empty() { String::new() } else { crate::html::mentions_property(&mentions) },
+            html,
+            objects: Vec::new(),
+        };
+        (message, outgoing)
     }
 
     /// Sends what was typed, or saves the edit of a message.
@@ -344,10 +717,10 @@ impl State {
         if text.is_empty() {
             return;
         }
-        let html = crate::html::compose(text);
         if let Some((edit_chat, id)) = self.editing.take()
             && edit_chat == chat
         {
+            let html = crate::html::compose(text);
             if let Some(history) = self.histories.get_mut(chat)
                 && let Some(message) = history.messages.iter_mut().find(|m| m.id == id)
             {
@@ -361,26 +734,15 @@ impl State {
             });
             return;
         }
-        let now = chrono::Utc::now().timestamp_millis();
-        let client_id = format!("{now}{}", now % 997);
-        let message = Message {
-            id: client_id.clone(),
-            client_id: client_id.clone(),
-            from: self.me.mri.clone(),
-            name: self.me.display_name.clone(),
-            time: now,
-            edited: None,
-            body: crate::model::Body::Rich(crate::html::parse(&html)),
-            reactions: Vec::new(),
-            delivery: Delivery::Sending,
-        };
+        let (message, outgoing) = self.outgoing(chat, text);
         if let Some(entry) = self.chats.iter_mut().find(|c| c.id == chat) {
             entry.bump(&message);
         }
+        let client_id = message.client_id.clone();
         self.histories.entry(chat.to_owned()).or_default().messages.push(message);
         self.backend.send(Command::Send {
             chat: chat.to_owned(),
-            html,
+            outgoing,
             client_id,
         });
     }

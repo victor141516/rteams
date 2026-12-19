@@ -23,6 +23,13 @@ pub fn show(ui: &mut Ui, state: &mut State) {
     );
     let rect = Rect::from_center_size(pos2(header.right() - 36.0, header.center().y), vec2(32.0, 32.0));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+    if widgets::icon_button(&mut child, Icon::Compose, 20.0, 32.0, theme::MUTED, "New message (Ctrl+N)").clicked()
+        || ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::N))
+    {
+        state.start_new_chat();
+    }
+    let rect = rect.translate(vec2(-34.0, 0.0));
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
     if widgets::icon_button(&mut child, Icon::Search, 20.0, 32.0, theme::MUTED, "Search chats (Ctrl+E)").clicked() {
         ui.memory_mut(|memory| memory.request_focus(egui::Id::unique("top-search")));
     }
@@ -66,6 +73,9 @@ pub fn show(ui: &mut Ui, state: &mut State) {
                 state.chats_open = !state.chats_open;
             }
             if state.chats_open {
+                if state.new_chat.is_some() {
+                    new_message_row(ui);
+                }
                 for chat in &others {
                     if row(ui, state, chat) {
                         open = Some(chat.id.clone());
@@ -102,12 +112,58 @@ fn section(ui: &mut Ui, title: &str, open: bool) -> bool {
     widgets::named(response, title).on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
 
+/// The chat being started, at the top of Chats as Teams lists it.
+fn new_message_row(ui: &mut Ui) {
+    let (outer, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
+    let rect = Rect::from_min_max(pos2(outer.left() + 18.0, outer.top()), pos2(outer.right() - 14.0, outer.bottom()));
+    ui.painter().rect_filled(rect, CornerRadius::same(4), theme::ROW_SELECTED);
+    let avatar = pos2(rect.left() + 37.0, rect.center().y);
+    ui.painter().circle_filled(avatar, 18.0, theme::REACTION_BG);
+    widgets::paint_icon(ui, Icon::ChatOutline, avatar, 18.0, theme::TEXT_LIST);
+    ui.painter().text(
+        pos2(rect.left() + 70.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        "New message",
+        theme::regular(14.0),
+        theme::TEXT,
+    );
+}
+
+/// The options of a chat, as its "⋯" and right-click menus list them.
+pub fn chat_menu(ui: &mut Ui, state: &mut State, chat: &Chat) {
+    ui.set_width(220.0);
+    let (icon, label) = if chat.read { (Icon::Unread, "Mark as unread") } else { (Icon::Read, "Mark as read") };
+    if widgets::menu_item(ui, Some(icon), label, theme::TEXT).clicked() {
+        if chat.read {
+            state.mark_unread(&chat.id, None);
+        } else {
+            state.mark_read_now(&chat.id);
+        }
+        ui.close();
+    }
+    let (icon, label) = if chat.favorite { (Icon::Unstar, "Unfavorite") } else { (Icon::Star, "Favorite") };
+    if widgets::menu_item(ui, Some(icon), label, theme::TEXT).clicked() {
+        state.set_favorite(&chat.id, !chat.favorite);
+        ui.close();
+    }
+    if chat.kind != ChatKind::Notes {
+        let (icon, label) = if chat.muted { (Icon::Unmute, "Unmute") } else { (Icon::Mute, "Mute") };
+        if widgets::menu_item(ui, Some(icon), label, theme::TEXT).clicked() {
+            state.set_muted(&chat.id, !chat.muted);
+            ui.close();
+        }
+    }
+}
+
 /// One chat; `true` when clicked.
-fn row(ui: &mut Ui, state: &State, chat: &Chat) -> bool {
+fn row(ui: &mut Ui, state: &mut State, chat: &Chat) -> bool {
     let width = ui.available_width();
     let (outer, response) = ui.allocate_exact_size(vec2(width, ROW), Sense::click());
     let rect = Rect::from_min_max(pos2(outer.left() + 18.0, outer.top()), pos2(outer.right() - 14.0, outer.bottom()));
-    let selected = state.current.as_deref() == Some(chat.id.as_str());
+    let selected = state.current.as_deref() == Some(chat.id.as_str()) && state.new_chat.is_none();
+    let menu_id = egui::Id::unique(("chat-menu", &chat.id));
+    let menu_open = egui::Popup::is_id_open(ui.ctx(), menu_id);
+    let hovered = response.hovered() || response.contains_pointer() || menu_open;
     if selected {
         ui.painter().rect_filled(rect, CornerRadius::same(4), theme::ROW_SELECTED);
     } else if response.hovered() {
@@ -131,13 +187,31 @@ fn row(ui: &mut Ui, state: &State, chat: &Chat) -> bool {
     let name_y = if preview.is_empty() { rect.center().y } else { rect.center().y - 9.0 };
     let name_color = if unread { theme::TEXT } else { theme::TEXT_LIST };
     let name_font = if unread { theme::bold(14.0) } else { theme::regular(14.0) };
-    let name = truncated(ui, &title, name_font.clone(), right - left - date_width - 8.0);
-    ui.painter().text(pos2(left, name_y), Align2::LEFT_CENTER, name, name_font, name_color);
-    ui.painter().galley(
-        pos2(right - date_width, name_y - date_galley.size().y / 2.0),
-        date_galley,
-        theme::MUTED,
-    );
+    let muted_width = if chat.muted { 20.0 } else { 0.0 };
+    let name = truncated(ui, &title, name_font.clone(), right - left - date_width - 8.0 - muted_width);
+    let name_rect = ui.painter().text(pos2(left, name_y), Align2::LEFT_CENTER, name, name_font, name_color);
+    if chat.muted {
+        widgets::paint_icon(ui, Icon::Muted, pos2(name_rect.right() + 11.0, name_y), 14.0, theme::MUTED);
+    }
+    // Under the pointer the date gives way to the chat's "⋯" menu.
+    if hovered {
+        let more = Rect::from_center_size(pos2(rect.right() - 28.0, name_y.max(rect.center().y - 9.0)), vec2(28.0, 28.0));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(more));
+        let button = widgets::icon_button(&mut child, Icon::More, 18.0, 28.0, theme::TEXT_LIST, "More chat options");
+        egui::Popup::menu(&button)
+            .id(menu_id)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| chat_menu(ui, state, chat));
+    } else {
+        ui.painter().galley(
+            pos2(right - date_width, name_y - date_galley.size().y / 2.0),
+            date_galley,
+            theme::MUTED,
+        );
+    }
+    egui::Popup::context_menu(&response)
+        .id(menu_id.with("context"))
+        .show(|ui| chat_menu(ui, state, chat));
     if !preview.is_empty() {
         let font = if unread { theme::semibold(12.0) } else { theme::regular(12.0) };
         let text = truncated(ui, &preview, font.clone(), right - left);
@@ -149,7 +223,7 @@ fn row(ui: &mut Ui, state: &State, chat: &Chat) -> bool {
             if unread { theme::TEXT } else { theme::MUTED },
         );
     }
-    if unread {
+    if unread && !hovered {
         ui.painter().circle_filled(pos2(rect.right() - 18.0, name_y), 3.5, theme::TEXT);
     }
     widgets::named(response, &title).clicked()
@@ -197,8 +271,9 @@ pub fn chat_avatar(ui: &Ui, state: &State, chat: &Chat, rect: Rect, ring: Color3
             let mri = state.peer(chat).unwrap_or_default();
             let name = state.name_of(&mri);
             widgets::paint_avatar(ui, rect, state.picture(&mri).as_deref(), &mri, &name);
-            if chat.kind == ChatKind::Notes {
-                widgets::presence_dot(ui, rect.right_bottom() - vec2(5.0, 5.0), 5.0, ring);
+            if let Some(presence) = state.presence.get(&mri) {
+                let radius = (rect.width() * 0.14).max(4.5);
+                widgets::presence_badge(ui, rect.right_bottom() - vec2(radius, radius), radius, *presence, ring);
             }
         }
     }

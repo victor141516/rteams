@@ -108,6 +108,46 @@ fn block_layout(ui: &Ui, block: &Block, x: f32, y: f32, max_width: f32, palette:
             }
             y
         }
+        Block::Reply(reply) => {
+            // Teams' quote: a dark card with a bar, who and when, and the
+            // start of the message.
+            let inner = (max_width - x - 26.0).max(80.0);
+            let header = ui.painter().layout(
+                format!("{}  {}", reply.name, super::widgets::short_date_time(reply.time)),
+                theme::regular(12.0),
+                theme::TEXT_LIST,
+                inner,
+            );
+            let preview = ui.painter().layout(
+                ellipsize(&reply.preview, 160),
+                theme::regular(14.0),
+                theme::TEXT,
+                inner,
+            );
+            let width = header.size().x.max(preview.size().x) + 26.0;
+            let rect = Rect::from_min_size(pos2(x, y), vec2(width, header.size().y + preview.size().y + 16.0));
+            laid.items.push(Item::Fill {
+                rect,
+                color: theme::QUOTE_BG,
+            });
+            laid.items.push(Item::Fill {
+                rect: Rect::from_min_size(rect.min + vec2(6.0, 6.0), vec2(3.0, rect.height() - 12.0)),
+                color: theme::QUOTE_BAR,
+            });
+            let header_height = header.size().y;
+            laid.items.push(Item::Text {
+                offset: vec2(x + 18.0, y + 6.0),
+                galley: header,
+                links: Vec::new(),
+            });
+            laid.items.push(Item::Text {
+                offset: vec2(x + 18.0, y + 8.0 + header_height),
+                galley: preview,
+                links: Vec::new(),
+            });
+            laid.size.x = laid.size.x.max(rect.right());
+            rect.bottom()
+        }
         Block::Image { url, width, height } => {
             let (w, h) = if *width > 0.0 && *height > 0.0 {
                 let scale = (IMAGE_MAX / width.max(*height)).min(1.0).min((max_width - x) / width);
@@ -121,6 +161,14 @@ fn block_layout(ui: &Ui, block: &Block, x: f32, y: f32, max_width: f32, palette:
             rect.bottom()
         }
     }
+}
+
+/// `text` cut to `max` characters with an ellipsis.
+fn ellipsize(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    text.chars().take(max).collect::<String>() + "…"
 }
 
 fn paragraph(ui: &Ui, spans: &[Span], x: f32, y: f32, width: f32, palette: Palette, laid: &mut Laid) -> f32 {

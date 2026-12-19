@@ -1,17 +1,20 @@
 //! The box to write in: "Type a message", growing with the text, Enter to
-//! send and Shift+Enter for a new line, and the bar above it while editing
-//! one of your messages.
+//! send and Shift+Enter for a new line, the bar above it while editing one
+//! of your messages or answering one, images to send, and the `@` list of
+//! the chat's people.
 
 use egui::{Align2, CornerRadius, Frame, Id, Key, Modifiers, Rect, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2};
 
 use super::widgets;
-use crate::model::Chat;
+use crate::html::Mention;
+use crate::model::{Chat, ChatKind};
 use crate::state::State;
 use crate::theme::{self, Icon};
 
 const LINE: f32 = 20.0;
 const MAX_LINES: usize = 8;
 const EDIT_BAR: f32 = 30.0;
+const REPLY_BAR: f32 = 62.0;
 
 fn editor_id(chat: &str) -> Id {
     Id::unique(("composer", chat))
@@ -28,7 +31,14 @@ pub fn height(ui: &Ui, state: &State, chat: &str, width: f32) -> f32 {
     );
     let lines = galley.rows.len().clamp(1, MAX_LINES);
     let editing = state.editing.as_ref().is_some_and(|(c, _)| c == chat);
-    48.0 + (lines as f32 - 1.0) * LINE + if editing { EDIT_BAR } else { 0.0 }
+    let bar = if editing {
+        EDIT_BAR
+    } else if state.replying.contains_key(chat) {
+        REPLY_BAR
+    } else {
+        0.0
+    };
+    48.0 + (lines as f32 - 1.0) * LINE + bar
 }
 
 pub fn show(ui: &mut Ui, state: &mut State, chat: &Chat) {
@@ -53,6 +63,38 @@ pub fn show(ui: &mut Ui, state: &mut State, chat: &Chat) {
             state.cancel_edit();
         }
         rect.min.y += EDIT_BAR;
+    } else if let Some(reply) = state.replying.get(&chat.id).cloned() {
+        // The message being answered, as the quote it will carry.
+        let bar = Rect::from_min_size(area.min, vec2(area.width(), REPLY_BAR - 6.0));
+        ui.painter().rect_filled(bar, CornerRadius::same(4), theme::BUBBLE);
+        ui.painter().rect_filled(
+            Rect::from_min_size(bar.min + vec2(8.0, 8.0), vec2(3.0, bar.height() - 16.0)),
+            CornerRadius::same(1),
+            theme::QUOTE_BAR,
+        );
+        ui.painter().text(
+            pos2(bar.left() + 20.0, bar.top() + 16.0),
+            Align2::LEFT_CENTER,
+            format!("{}  {}", reply.name, widgets::short_date_time(reply.time)),
+            theme::regular(12.0),
+            theme::TEXT_LIST,
+        );
+        let preview = super::chatlist::truncated(ui, &reply.preview, theme::regular(14.0), bar.width() - 64.0);
+        ui.painter().text(
+            pos2(bar.left() + 20.0, bar.top() + 37.0),
+            Align2::LEFT_CENTER,
+            preview,
+            theme::regular(14.0),
+            theme::TEXT,
+        );
+        let close = Rect::from_center_size(pos2(bar.right() - 16.0, bar.center().y), vec2(24.0, 24.0));
+        let mut child = ui.new_child(UiBuilder::new().max_rect(close));
+        if widgets::icon_button(&mut child, Icon::Dismiss, 16.0, 24.0, theme::MUTED, "Cancel reply").clicked()
+            || ui.input(|input| input.key_pressed(Key::Escape))
+        {
+            state.replying.remove(&chat.id);
+        }
+        rect.min.y += REPLY_BAR;
     }
     if chat.disabled {
         ui.painter().rect_filled(rect, CornerRadius::same(4), theme::BUBBLE);
@@ -82,6 +124,45 @@ pub fn show(ui: &mut Ui, state: &mut State, chat: &Chat) {
         );
     }
 
+    // The people a trailing `@word` could name, in group and meeting chats.
+    let candidates = mention_candidates(state, chat);
+    let mut mention = None;
+    if focused && !candidates.is_empty() {
+        let pick = ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Tab) || input.consume_key(Modifiers::NONE, Key::Enter));
+        if pick {
+            mention = Some(candidates[0].clone());
+        }
+        let list = Rect::from_min_size(
+            pos2(rect.left(), rect.top() - 6.0 - 40.0 * candidates.len() as f32),
+            vec2(280.0, 40.0 * candidates.len() as f32),
+        );
+        egui::Area::new(Id::unique(("mentions", &chat.id)))
+            .order(egui::Order::Foreground)
+            .fixed_pos(list.min)
+            .show(ui.ctx(), |ui| {
+                ui.painter().rect(list, CornerRadius::same(6), theme::BUBBLE, Stroke::new(1.0, theme::DIVIDER), StrokeKind::Inside);
+                for (index, user) in candidates.iter().enumerate() {
+                    let row = Rect::from_min_size(list.min + vec2(0.0, 40.0 * index as f32), vec2(list.width(), 40.0));
+                    let response = ui.interact(row, Id::unique(("mention", &chat.id, &user.mri)), egui::Sense::click());
+                    if response.hovered() || index == 0 {
+                        ui.painter().rect_filled(row.shrink(2.0), CornerRadius::same(4), theme::ROW_SELECTED);
+                    }
+                    let face = Rect::from_center_size(pos2(row.left() + 22.0, row.center().y), vec2(26.0, 26.0));
+                    widgets::paint_avatar(ui, face, state.picture(&user.mri).as_deref(), &user.mri, &user.display_name);
+                    ui.painter().text(
+                        pos2(row.left() + 44.0, row.center().y),
+                        Align2::LEFT_CENTER,
+                        &user.display_name,
+                        theme::regular(14.0),
+                        theme::TEXT,
+                    );
+                    if widgets::named(response, &user.display_name).clicked() {
+                        mention = Some(user.clone());
+                    }
+                }
+            });
+    }
+
     // Enter sends; Shift+Enter breaks the line.
     let mut send = false;
     if focused {
@@ -109,8 +190,35 @@ pub fn show(ui: &mut Ui, state: &mut State, chat: &Chat) {
     let mut child = ui.new_child(UiBuilder::new().max_rect(emoji));
     let response = widgets::icon_button(&mut child, Icon::Emoji, 20.0, 32.0, theme::MUTED, "Emoji");
     emoji_popup(ui, state, chat, &response);
+    let starting = chat.id.starts_with("new:");
+    let x = if starting {
+        x
+    } else {
+        let image = emoji.translate(vec2(-34.0, 0.0));
+        let mut child = ui.new_child(UiBuilder::new().max_rect(image));
+        if widgets::icon_button(&mut child, Icon::Image, 20.0, 32.0, theme::MUTED, "Send an image").clicked() {
+            state.pick_images(ui.ctx(), &chat.id);
+        }
+        x - 34.0
+    };
 
     let mut draft = state.drafts.get(&chat.id).cloned().unwrap_or_default();
+    if let Some(user) = mention {
+        // "@Bor" becomes "@Borja Rocha " and the message will name them.
+        if let Some(at) = draft.rfind('@') {
+            draft.truncate(at);
+        }
+        draft.push_str(&format!("@{} ", user.display_name));
+        state.drafts.insert(chat.id.clone(), draft.clone());
+        state.mentions.entry(chat.id.clone()).or_default().push(Mention {
+            name: user.display_name.clone(),
+            mri: user.mri.clone(),
+        });
+        let mut edit = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+        let end = egui::text::CCursor::new(draft.chars().count());
+        edit.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
+        edit.store(ui.ctx(), id);
+    }
     let has_text = !draft.trim().is_empty();
     let send_rect = Rect::from_center_size(send_center, vec2(32.0, 32.0));
     let mut child = ui.new_child(UiBuilder::new().max_rect(send_rect));
@@ -137,11 +245,17 @@ pub fn show(ui: &mut Ui, state: &mut State, chat: &Chat) {
             state.drafts.remove(&chat.id);
         } else {
             state.drafts.insert(chat.id.clone(), draft.clone());
-            state.typed(&chat.id);
+            if !starting {
+                state.typed(&chat.id);
+            }
         }
     }
     if send && !draft.trim().is_empty() {
-        state.send(&chat.id, &draft);
+        if starting {
+            state.send_first(&draft);
+        } else {
+            state.send(&chat.id, &draft);
+        }
         state.drafts.remove(&chat.id);
         ui.memory_mut(|memory| memory.request_focus(id));
     }
@@ -151,37 +265,43 @@ pub fn show(ui: &mut Ui, state: &mut State, chat: &Chat) {
     }
 }
 
+/// The people of a group or meeting chat whose name starts like the `@word`
+/// the draft ends with.
+fn mention_candidates(state: &State, chat: &Chat) -> Vec<crate::model::User> {
+    if !matches!(chat.kind, ChatKind::Group | ChatKind::Meeting) {
+        return Vec::new();
+    }
+    let draft = state.drafts.get(&chat.id).map(String::as_str).unwrap_or_default();
+    let Some(at) = draft.rfind('@') else { return Vec::new() };
+    let word = &draft[at + 1..];
+    if word.contains('\n') || word.chars().count() > 30 || (at > 0 && !draft[..at].ends_with(char::is_whitespace)) {
+        return Vec::new();
+    }
+    let word = word.to_lowercase();
+    chat.members
+        .iter()
+        .filter(|mri| **mri != state.me.mri)
+        .filter_map(|mri| state.users.get(mri))
+        .filter(|user| {
+            user.display_name
+                .to_lowercase()
+                .split_whitespace()
+                .any(|part| part.starts_with(&word))
+                || user.display_name.to_lowercase().starts_with(&word)
+        })
+        .take(6)
+        .cloned()
+        .collect()
+}
+
 /// A small grid of emoji to add to the draft.
 fn emoji_popup(ui: &Ui, state: &mut State, chat: &Chat, anchor: &egui::Response) {
-    const EMOJI: [&str; 40] = [
-        "😀", "😃", "😄", "😁", "😆", "😅", "😂", "🤣", "😊", "😇", "🙂", "😉", "😍", "🥰", "😘", "😋", "😜", "🤪", "😎",
-        "🤩", "🥳", "😏", "😒", "😞", "😢", "😭", "😤", "😠", "😱", "🤔", "🤗", "🙄", "😴", "👍", "👎", "👏", "🙏", "❤️",
-        "🔥", "🎉",
-    ];
     let mut picked = None;
     egui::Popup::menu(anchor)
         .id(Id::unique(("emoji-popup", &chat.id)))
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .align(egui::RectAlign::TOP_END)
-        .show(|ui| {
-            ui.set_width(8.0 * 34.0);
-            egui::Grid::new(("emoji-grid", &chat.id)).spacing(vec2(2.0, 2.0)).show(ui, |ui| {
-                for (index, emoji) in EMOJI.iter().enumerate() {
-                    let (rect, response) = ui.allocate_exact_size(vec2(32.0, 32.0), egui::Sense::click());
-                    if response.hovered() {
-                        ui.painter().rect_filled(rect, CornerRadius::same(4), theme::ROW_SELECTED);
-                    }
-                    ui.painter()
-                        .text(rect.center(), Align2::CENTER_CENTER, *emoji, theme::regular(20.0), theme::TEXT);
-                    if widgets::named(response, emoji).clicked() {
-                        picked = Some(*emoji);
-                    }
-                    if index % 8 == 7 {
-                        ui.end_row();
-                    }
-                }
-            });
-        });
+        .show(|ui| picked = widgets::emoji_grid(ui, &chat.id));
     if let Some(emoji) = picked {
         state.drafts.entry(chat.id.clone()).or_default().push_str(emoji);
         ui.memory_mut(|memory| memory.request_focus(editor_id(&chat.id)));

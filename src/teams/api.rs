@@ -25,6 +25,41 @@ struct Tokens {
     account: Account,
     session: Option<Session>,
     middle_tier: Option<Token>,
+    /// The Favorites folder and the folders' version, which every change
+    /// to them names.
+    favorites: Option<(String, i64)>,
+}
+
+/// Someone's availability, as Teams' presence service reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Presence {
+    Available,
+    Busy,
+    DoNotDisturb,
+    Away,
+    Offline,
+}
+
+impl Presence {
+    fn parse(availability: &str) -> Self {
+        match availability {
+            "Available" => Self::Available,
+            "Busy" | "BusyIdle" | "InACall" | "InAMeeting" => Self::Busy,
+            "DoNotDisturb" | "Presenting" | "Focusing" => Self::DoNotDisturb,
+            "Away" | "BeRightBack" | "AvailableIdle" => Self::Away,
+            _ => Self::Offline,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Available => "Available",
+            Self::Busy => "Busy",
+            Self::DoNotDisturb => "Do not disturb",
+            Self::Away => "Away",
+            Self::Offline => "Offline",
+        }
+    }
 }
 
 /// A page of a chat's history, newest last.
@@ -42,6 +77,7 @@ impl Client {
                 account,
                 session: None,
                 middle_tier: None,
+                favorites: None,
             })),
         }
     }
@@ -130,15 +166,178 @@ impl Client {
             .as_array()
             .map(|chats| chats.iter().filter_map(Chat::from_csa).collect())
             .unwrap_or_default();
-        let favorites = body["conversationFolders"]["conversationFolders"]
+        let folders = &body["conversationFolders"];
+        let favorite_folder = folders["conversationFolders"]
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|folder| folder["folderType"] == "Favorites")
+            .find(|folder| folder["folderType"] == "Favorites");
+        let favorites = favorite_folder
+            .into_iter()
             .flat_map(|folder| folder["conversationFolderItems"].as_array().into_iter().flatten())
             .filter_map(|item| item["conversationId"].as_str().map(str::to_owned))
             .collect();
+        if let (Some(folder), Some(version)) = (
+            favorite_folder.and_then(|folder| folder["id"].as_str()),
+            folders["folderHierarchyVersion"].as_i64(),
+        ) {
+            self.inner.lock().await.favorites = Some((folder.to_owned(), version));
+        }
         Ok((chats, favorites))
+    }
+
+    /// Adds the chat to Favorites, or with `add` false takes it out.
+    pub async fn favorite(&self, chat: &str, add: bool) -> Result<()> {
+        if self.inner.lock().await.favorites.is_none() {
+            self.chats().await?;
+        }
+        let (folder, version) = self
+            .inner
+            .lock()
+            .await
+            .favorites
+            .clone()
+            .context("no Favorites folder")?;
+        let session = self.session().await?;
+        let body = json!({
+            "folderHierarchyVersion": version,
+            "supportsAdditionalSystemGeneratedFolders": true,
+            "supportsSliceItems": false,
+            "actions": [{"action": if add { "AddItem" } else { "RemoveItem" }, "folderId": folder, "itemId": chat}],
+        });
+        let answer: Value = self
+            .http
+            .post("https://teams.live.com/api/csa/api/v1/teams/users/me/conversationFolders?supportsAdditionalSystemGeneratedFolders=true")
+            .header("x-skypetoken", &session.skype_token.value)
+            .header("ms-ic3-product", "tfl")
+            .header("ms-ic3-additional-product", "Sfl")
+            .json(&body)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await
+            .unwrap_or_default();
+        let mut tokens = self.inner.lock().await;
+        match answer["folderHierarchyVersion"].as_i64() {
+            Some(version) => tokens.favorites = Some((folder, version)),
+            // Read the folders again before the next change.
+            None => tokens.favorites = None,
+        }
+        Ok(())
+    }
+
+    /// Mutes the chat (its alerts off), or unmutes it.
+    pub async fn mute(&self, chat: &str, muted: bool) -> Result<()> {
+        let body = json!({"alerts": if muted { "false" } else { "true" }});
+        self.set_property(chat, "alerts", body).await
+    }
+
+    /// Marks the chat unread from the message `id` on (`None` takes the
+    /// mark away), as Teams' "Mark as unread" does.
+    pub async fn bookmark(&self, chat: &str, unread_from: Option<(&str, &str)>) -> Result<()> {
+        let now = chrono::Utc::now().timestamp_millis();
+        let value = match unread_from {
+            Some((id, client_id)) => {
+                let before = id.parse::<i64>().map(|id| id - 1).unwrap_or_default();
+                format!("{before};{now};{client_id}")
+            }
+            None => format!("0;{now};0"),
+        };
+        self.set_property(chat, "consumptionHorizonBookmark", json!({"consumptionHorizonBookmark": value}))
+            .await
+    }
+
+    async fn set_property(&self, chat: &str, name: &str, body: Value) -> Result<()> {
+        self.chat_request(
+            reqwest::Method::PUT,
+            &format!("/v1/users/ME/conversations/{}/properties?name={name}", encode(chat)),
+            Some(body),
+        )
+        .await
+        .map(drop)
+    }
+
+    /// The Activity feed: Teams' `48:notifications` stream.
+    pub async fn activity(&self) -> Result<Vec<crate::model::Activity>> {
+        let page = self
+            .chat_request(
+                reqwest::Method::GET,
+                "/v1/users/ME/conversations/48:notifications/messages?view=msnp24Equivalent|supportsMessageProperties&pageSize=50&startTime=1",
+                None,
+            )
+            .await?;
+        Ok(page["messages"]
+            .as_array()
+            .map(|messages| messages.iter().filter_map(crate::model::Activity::from_json).collect())
+            .unwrap_or_default())
+    }
+
+    /// Starts a one-on-one chat with `mri` and returns its id. Personal
+    /// accounts' one-on-one chats are "sticky": the service gives the same
+    /// chat for the same two people every time.
+    pub async fn create_chat(&self, me: &str, mri: &str) -> Result<String> {
+        let session = self.session().await?;
+        let body = json!({
+            "members": [{"id": me, "role": "Admin"}, {"id": mri, "role": "Admin"}],
+            "properties": {"threadType": "chat", "isStickyThread": "true"},
+        });
+        let response = self
+            .http
+            .post(format!("{}/v1/threads", session.chat_service))
+            .header("authentication", format!("skypetoken={}", session.skype_token.value))
+            .json(&body)
+            .send()
+            .await?
+            .error_for_status()?;
+        let location = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        location
+            .rsplit('/')
+            .next()
+            .filter(|id| id.starts_with("19:"))
+            .map(str::to_owned)
+            .context("the chat service did not say which chat it made")
+    }
+
+    /// Uploads an image for the chat to the media service and returns its
+    /// object id and address.
+    pub async fn upload_image(&self, chat: &str, name: &str, bytes: Vec<u8>) -> Result<(String, String)> {
+        let session = self.session().await?;
+        let auth = format!("skype_token {}", session.skype_token.value);
+        let created: Value = self
+            .http
+            .post(format!("{AMS}/v1/objects/"))
+            .header(reqwest::header::AUTHORIZATION, &auth)
+            .header("x-ms-client-version", super::CLIENT_VERSION)
+            .header("x-ams-post-sharing-mode", "Attached")
+            .json(&json!({
+                "type": "pish/image",
+                "permissions": {chat: ["read"]},
+                "sharingMode": "Attached",
+                "filename": name,
+            }))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let id = created["id"].as_str().context("no object id")?.to_owned();
+        self.http
+            .put(format!("{AMS}/v1/objects/{id}/content/imgpsh"))
+            .header(reqwest::header::AUTHORIZATION, &auth)
+            .header("x-ms-client-version", super::CLIENT_VERSION)
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .body(bytes)
+            .send()
+            .await?
+            .error_for_status()?;
+        let url = format!("{AMS}/v1/objects/{id}/views/imgo");
+        Ok((id, url))
     }
 
     /// The newest messages of a chat, or the page `older` links to.
@@ -175,15 +374,21 @@ impl Client {
     }
 
     /// Sends an HTML message and returns the id the server gave it.
-    pub async fn send(&self, chat: &str, html: &str, client_id: &str, name: &str) -> Result<String> {
-        let body = json!({
-            "content": html,
+    pub async fn send(&self, chat: &str, outgoing: &Outgoing, client_id: &str, name: &str) -> Result<String> {
+        let mut body = json!({
+            "content": outgoing.html,
             "messagetype": "RichText/Html",
             "contenttype": "text",
             "clientmessageid": client_id,
             "imdisplayname": name,
             "properties": {"importance": "", "subject": ""},
         });
+        if !outgoing.mentions.is_empty() {
+            body["properties"]["mentions"] = json!(outgoing.mentions);
+        }
+        if !outgoing.objects.is_empty() {
+            body["amsreferences"] = json!(outgoing.objects);
+        }
         let answer = self
             .chat_request(
                 reqwest::Method::POST,
@@ -291,6 +496,60 @@ impl Client {
         Ok(user)
     }
 
+    /// People whose name, email or phone matches `query`.
+    pub async fn search_users(&self, query: &str) -> Result<Vec<User>> {
+        let session = self.session().await?;
+        let token = self.middle_tier_token().await?;
+        let body: Value = self
+            .http
+            .post(format!("{}/beta/users/searchUsers?ggEnabled=true&resultCount=20", session.middle_tier))
+            .bearer_auth(token)
+            .header("x-skypetoken", &session.skype_token.value)
+            .json(&json!({"emails": [], "phones": [], "searchKeyWord": query}))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        // Keyed by the words searched.
+        Ok(body
+            .as_object()
+            .into_iter()
+            .flat_map(|groups| groups.values())
+            .flat_map(|group| group["userProfiles"].as_array().into_iter().flatten())
+            .filter_map(User::from_profile)
+            .collect())
+    }
+
+    /// The availability of each of `mris`.
+    pub async fn presence(&self, mris: &[String]) -> Result<Vec<(String, Presence)>> {
+        let session = self.session().await?;
+        let token = self.middle_tier_token().await?;
+        let body: Vec<Value> = mris.iter().map(|mri| json!({"mri": mri, "source": "ups"})).collect();
+        let answer: Value = self
+            .http
+            .post("https://teams.live.com/ups/global/v1/presence/getpresence/")
+            .bearer_auth(token)
+            .header("x-skypetoken", &session.skype_token.value)
+            .header("x-ms-client-consumer-type", "teams4life")
+            .json(&body)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(answer
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| {
+                let mri = entry["mri"].as_str()?.to_owned();
+                let availability = entry["presence"]["availability"].as_str().unwrap_or("Offline");
+                Some((mri, Presence::parse(availability)))
+            })
+            .collect())
+    }
+
     /// Someone's profile by MRI.
     pub async fn user(&self, mri: &str) -> Result<User> {
         let session = self.session().await?;
@@ -341,6 +600,18 @@ impl Client {
         }
         Ok(cookie.join("; "))
     }
+}
+
+/// The media service holding images sent in chats.
+const AMS: &str = "https://experimental-api.asm.skype.com";
+
+/// A message to send: its HTML, the people it mentions (as Teams lists
+/// them) and the media objects it shows.
+#[derive(Clone, Debug, Default)]
+pub struct Outgoing {
+    pub html: String,
+    pub mentions: String,
+    pub objects: Vec<String>,
 }
 
 /// A path segment: chat ids and MRIs carry `:` and `@`, which the

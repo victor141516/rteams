@@ -3,3 +3,7 @@
 
 pub mod api;
 pub mod trouter;
+
+/// The Teams web client version rteams presents itself as (the media
+/// service reads the platform from it).
+const CLIENT_VERSION: &str = "1415/26120106447";

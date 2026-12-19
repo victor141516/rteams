@@ -35,9 +35,13 @@ pub const BADGE: Color32 = Color32::from_rgb(0xc4, 0x31, 0x4b);
 pub const MENTION: Color32 = Color32::from_rgb(0xff, 0xc2, 0x4b);
 pub const CODE_BG: Color32 = Color32::from_rgb(0x1f, 0x1f, 0x1f);
 pub const QUOTE_BAR: Color32 = Color32::from_rgb(0x70, 0x70, 0x70);
+/// Behind a reply's quote, in either bubble.
+pub const QUOTE_BG: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 90);
 pub const REACTION_BG: Color32 = Color32::from_rgb(0x33, 0x33, 0x33);
 pub const REACTION_MINE: Color32 = Color32::from_rgb(0x44, 0x47, 0x91);
 pub const PRESENCE: Color32 = Color32::from_rgb(0x6b, 0xb7, 0x00);
+pub const BUSY: Color32 = Color32::from_rgb(0xd7, 0x41, 0x41);
+pub const AWAY: Color32 = Color32::from_rgb(0xf8, 0xd2, 0x2a);
 pub const DANGER: Color32 = Color32::from_rgb(0xe3, 0x73, 0x73);
 /// The meeting chats' calendar tile.
 pub const MEETING_TILE: Color32 = Color32::from_rgb(0x3d, 0x3e, 0x78);
@@ -91,6 +95,20 @@ fastframe_icons::icons! {
         prefix: "rteams-icon-",
         directory: "../assets/icons/",
         ChatFilled => "chat-filled",
+        ChatOutline => "chat",
+        Activity => "activity",
+        ActivityFilled => "activity-filled",
+        Compose => "compose",
+        EmojiAdd => "emoji-add",
+        Image => "image",
+        Reply => "reply",
+        Muted => "muted",
+        Mute => "mute",
+        Unmute => "unmute",
+        Star => "star",
+        Unstar => "unstar",
+        Unread => "unread",
+        Read => "read",
         VideoSmall => "video-small",
         CalendarSmall => "calendar-small",
         Search => "search",

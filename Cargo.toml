@@ -31,6 +31,8 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 emojis = "0.9"
 open = "5"
 uuid = { version = "1", features = ["v4"] }
+# The native file dialog for sending images (run off the interface thread).
+rfd = "0.18"
 # Trouter wraps some notification bodies in base64 gzip.
 base64 = "0.22"
 flate2 = "1"

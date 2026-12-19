@@ -28,15 +28,78 @@ pub enum Block {
     Code(String),
     List { ordered: bool, items: Vec<Vec<Span>> },
     Image { url: String, width: f32, height: f32 },
+    /// The message a reply answers, as Teams quotes it.
+    Reply(Reply),
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Reply {
+    /// The quoted message's id.
+    pub id: String,
+    pub name: String,
+    pub mri: String,
+    /// When it was written, in milliseconds.
+    pub time: i64,
+    pub preview: String,
 }
 
 /// The blocks of an HTML message body.
 pub fn parse(html: &str) -> Vec<Block> {
+    let (reply, rest) = take_reply(html);
     let mut parser = Parser::default();
-    for token in tokenize(html) {
+    for token in tokenize(&rest) {
         parser.token(token);
     }
-    parser.finish()
+    let mut blocks = parser.finish();
+    if let Some(reply) = reply {
+        blocks.insert(0, Block::Reply(reply));
+    }
+    blocks
+}
+
+/// Takes out the quote of a reply (`<blockquote itemtype=".../Reply">`).
+fn take_reply(html: &str) -> (Option<Reply>, String) {
+    let Some(start) = html.find("<blockquote").filter(|&start| {
+        html[start..].find('>').is_some_and(|end| html[start..start + end].contains("schema.skype.com/Reply"))
+    }) else {
+        return (None, html.to_owned());
+    };
+    let Some(end) = html[start..].find("</blockquote>").map(|end| start + end) else {
+        return (None, html.to_owned());
+    };
+    let mut reply = Reply::default();
+    let mut field: Option<&str> = None;
+    let mut preview = String::new();
+    for token in tokenize(&html[start..end]) {
+        match token {
+            Token::Open { name, attrs, .. } => {
+                let attr = |key: &str| attrs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+                if name == "blockquote" {
+                    reply.id = attr("itemid").unwrap_or_default();
+                }
+                match attr("itemprop").as_deref() {
+                    Some("mri") => {
+                        reply.mri = attr("itemid").unwrap_or_default();
+                        field = Some("name");
+                    }
+                    Some("time") => reply.time = attr("itemid").and_then(|t| t.parse().ok()).unwrap_or(0),
+                    Some("preview") => field = Some("preview"),
+                    _ => {}
+                }
+            }
+            Token::Close(name) if name == "strong" || name == "p" => field = None,
+            Token::Close(_) => {}
+            Token::Text(text) => match field {
+                Some("name") => reply.name.push_str(&text),
+                Some("preview") => preview.push_str(&text),
+                _ => {}
+            },
+        }
+    }
+    reply.preview = preview.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut rest = html[..start].to_owned();
+    rest.push_str(&html[end + "</blockquote>".len()..]);
+    (Some(reply), rest)
 }
 
 /// Plain text with paragraphs on their own lines: the chat list's preview
@@ -80,6 +143,7 @@ fn block_text(block: &Block, out: &mut String) {
             }
         }
         Block::Image { .. } => out.push_str("Image"),
+        Block::Reply(_) => {}
     }
 }
 
@@ -200,16 +264,81 @@ pub fn escape(text: &str) -> String {
 /// (`**bold**`, `*italic*` or `_italic_`, `~~strike~~`, `` `code` ``) and
 /// its `(wave)` emoticons as emoji.
 pub fn compose(text: &str) -> String {
+    compose_with(text, None, &[])
+}
+
+/// Someone mentioned in a message: `@name` in the text.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mention {
+    pub name: String,
+    pub mri: String,
+}
+
+/// [`compose`], quoting `reply` first and turning each `@name` of
+/// `mentions` into Teams' mention (whose ids `mentions_property` lists).
+pub fn compose_with(text: &str, reply: Option<&Reply>, mentions: &[Mention]) -> String {
     let lines: Vec<&str> = text.trim_end().lines().collect();
-    let mut out = String::from("<p>");
+    let mut out = String::new();
+    if let Some(reply) = reply {
+        out.push_str(&format!(
+            "<blockquote itemscope itemtype=\"http://schema.skype.com/Reply\" itemid=\"{id}\"><strong itemprop=\"mri\" itemid=\"{mri}\">{name}</strong><span itemprop=\"time\" itemid=\"{id}\"></span><p itemprop=\"preview\">{preview}</p></blockquote>",
+            id = escape(&reply.id),
+            mri = escape(&reply.mri),
+            name = escape(&reply.name),
+            preview = escape(&reply.preview),
+        ));
+    }
+    if lines.is_empty() {
+        return out;
+    }
+    out.push_str("<p>");
     for (index, line) in lines.iter().enumerate() {
         if index > 0 {
             out.push_str("<br>");
         }
-        out.push_str(&markdown(&emoticons(line)));
+        let mut line = markdown(&emoticons(line));
+        for (id, mention) in mentions.iter().enumerate() {
+            let typed = format!("@{}", escape(&mention.name));
+            let span = format!(
+                "<span itemscope itemtype=\"http://schema.skype.com/Mention\" itemid=\"{id}\">{}</span>",
+                escape(&mention.name)
+            );
+            line = line.replacen(&typed, &span, 1);
+        }
+        out.push_str(&line);
     }
     out.push_str("</p>");
     out
+}
+
+/// An image on the media service, as Teams' editor puts it in a message.
+pub fn image(url: &str, object: &str, width: u32, height: u32) -> String {
+    // Teams shows sent images at most this wide.
+    let scale = (360.0 / width.max(1) as f32).min(1.0);
+    let (w, h) = ((width as f32 * scale) as u32, (height as f32 * scale) as u32);
+    format!(
+        "<p><img alt=\"image\" src=\"{url}\" width=\"{w}\" height=\"{h}\" itemscope itemtype=\"http://schema.skype.com/AMSImage\" itemid=\"{object}\" id=\"{object}\"></p>",
+        url = escape(url),
+        object = escape(object),
+    )
+}
+
+/// The `mentions` property a message with `mentions` carries.
+pub fn mentions_property(mentions: &[Mention]) -> String {
+    let list: Vec<serde_json::Value> = mentions
+        .iter()
+        .enumerate()
+        .map(|(id, mention)| {
+            serde_json::json!({
+                "@type": "http://schema.skype.com/Mention",
+                "itemid": id.to_string(),
+                "mri": mention.mri,
+                "mentionType": "person",
+                "displayName": mention.name,
+            })
+        })
+        .collect();
+    serde_json::Value::Array(list).to_string()
 }
 
 /// One line's inline Markdown as HTML, the rest escaped.
@@ -705,6 +834,24 @@ x</pre><ul><li>uno</li><li>dos</li></ul><p><img itemtype="http://schema.skype.co
         assert_eq!(blocks[1], Block::Code("let x = 1;\nx".into()));
         assert!(matches!(&blocks[2], Block::List { ordered: false, items } if items.len() == 2));
         assert!(matches!(&blocks[3], Block::Image { width, .. } if *width == 200.0));
+    }
+
+    #[test]
+    fn replies_round_trip() {
+        let reply = Reply {
+            id: "1797704110188".into(),
+            name: "Victor Fernandez".into(),
+            mri: "8:victor141516".into(),
+            time: 1_797_704_110_188,
+            preview: "Mensaje original".into(),
+        };
+        let mention = Mention { name: "Ana Pérez".into(), mri: "8:ana".into() };
+        let html = compose_with("hola @Ana Pérez", Some(&reply), std::slice::from_ref(&mention));
+        let blocks = parse(&html);
+        assert_eq!(blocks[0], Block::Reply(reply));
+        let Block::Paragraph(spans) = &blocks[1] else { panic!("{blocks:?}") };
+        assert!(spans.iter().any(|s| s.text == "Ana Pérez" && s.style.mention));
+        assert!(mentions_property(&[mention]).contains("\"mri\":\"8:ana\""));
     }
 
     #[test]

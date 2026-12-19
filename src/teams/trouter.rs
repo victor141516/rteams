@@ -16,11 +16,11 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_tungstenite::tungstenite::Message as Frame;
 
+use super::CLIENT_VERSION;
 use super::api::Client;
 
 const CONNECT_URL: &str = "wss://go.trouter.teams.microsoft.com/v4/c";
 const REGISTRAR_URL: &str = "https://edge.skype.com/registrar/prod/v2/registrations";
-const CLIENT_VERSION: &str = "1415/26120106447";
 
 /// What the socket delivers.
 #[derive(Debug)]

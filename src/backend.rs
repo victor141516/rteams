@@ -8,8 +8,8 @@ use serde_json::Value;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::auth::{self, Account, SignedOut};
-use crate::model::{Chat, Message, User};
-use crate::teams::api::Client;
+use crate::model::{Activity, Chat, Message, User};
+use crate::teams::api::{Client, Outgoing, Presence};
 use crate::teams::trouter::{self, Push};
 
 #[derive(Debug)]
@@ -18,7 +18,11 @@ pub enum Command {
     Chats,
     /// A chat's newest messages, or the page `older` links to.
     Messages { chat: String, older: Option<String> },
-    Send { chat: String, html: String, client_id: String },
+    Send { chat: String, outgoing: Outgoing, client_id: String },
+    /// Uploads an image and sends it (with `outgoing`'s text after it).
+    SendImage { chat: String, outgoing: Outgoing, client_id: String, image: Image },
+    /// Starts a chat with someone and sends it its first message.
+    StartChat { mri: String, outgoing: Outgoing, client_id: String },
     Edit { chat: String, id: String, html: String },
     Delete { chat: String, id: String },
     React { chat: String, id: String, key: String, add: bool },
@@ -26,6 +30,23 @@ pub enum Command {
     Typing { chat: String },
     /// Profiles of people not met yet.
     Users(Vec<String>),
+    Favorite { chat: String, add: bool },
+    Mute { chat: String, muted: bool },
+    /// Marks the chat unread from that message on, or (`None`) clears
+    /// that mark.
+    Bookmark { chat: String, from: Option<(String, String)> },
+    SearchUsers(String),
+    Presence(Vec<String>),
+    Activity,
+}
+
+/// An image to send.
+#[derive(Debug)]
+pub struct Image {
+    pub name: String,
+    pub bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
 }
 
 #[derive(Debug)]
@@ -42,7 +63,14 @@ pub enum Event {
     Typing { chat: String, from: String, name: String },
     Sent { chat: String, client_id: String, id: String },
     SendFailed { chat: String, client_id: String, error: String },
+    /// The chat started with `mri` for a first message.
+    ChatStarted { mri: String, chat: String, client_id: String, id: String },
     Users(Vec<User>),
+    SearchResults { query: String, users: Vec<User> },
+    Presence(Vec<(String, Presence)>),
+    Activity(Vec<Activity>),
+    /// A new entry of the Activity feed, live.
+    ActivityItem(Activity),
     /// What pictures load with: the middle tier's cookie and the Skype
     /// token.
     ImageAuth { cookie: String, skype_token: String },
@@ -200,13 +228,81 @@ async fn handle(client: Client, command: Command, name: String, emit: Emit) {
                 }
             }
         }
-        Command::Send { chat, html, client_id } => match client.send(&chat, &html, &client_id, &name).await {
+        Command::Send { chat, outgoing, client_id } => match client.send(&chat, &outgoing, &client_id, &name).await {
             Ok(id) => emit.send(Event::Sent { chat, client_id, id }),
             Err(error) => emit.send(Event::SendFailed {
                 chat,
                 client_id,
                 error: error.to_string(),
             }),
+        },
+        Command::SendImage { chat, mut outgoing, client_id, image } => {
+            let sent = async {
+                let (object, url) = client.upload_image(&chat, &image.name, image.bytes).await?;
+                outgoing.html.push_str(&crate::html::image(&url, &object, image.width, image.height));
+                outgoing.objects.push(object);
+                client.send(&chat, &outgoing, &client_id, &name).await
+            };
+            match sent.await {
+                Ok(id) => emit.send(Event::Sent { chat, client_id, id }),
+                Err(error) => emit.send(Event::SendFailed {
+                    chat,
+                    client_id,
+                    error: error.to_string(),
+                }),
+            }
+        }
+        Command::StartChat { mri, outgoing, client_id } => {
+            let started = async {
+                let me = format!("8:{}", client.session().await?.skype_id);
+                let chat = client.create_chat(&me, &mri).await?;
+                let id = client.send(&chat, &outgoing, &client_id, &name).await?;
+                anyhow::Ok((chat, id))
+            };
+            match started.await {
+                Ok((chat, id)) => {
+                    emit.send(Event::ChatStarted { mri, chat, client_id, id });
+                    if let Ok((chats, favorites)) = client.chats().await {
+                        emit.send(Event::Chats { chats, favorites });
+                    }
+                }
+                Err(error) => emit.send(Event::SendFailed {
+                    chat: format!("new:{mri}"),
+                    client_id,
+                    error: error.to_string(),
+                }),
+            }
+        }
+        Command::Favorite { chat, add } => match client.favorite(&chat, add).await {
+            Ok(()) => {
+                if let Ok((chats, favorites)) = client.chats().await {
+                    emit.send(Event::Chats { chats, favorites });
+                }
+            }
+            Err(error) => emit.error("changing Favorites", &error),
+        },
+        Command::Mute { chat, muted } => {
+            if let Err(error) = client.mute(&chat, muted).await {
+                emit.error(if muted { "muting" } else { "unmuting" }, &error);
+            }
+        }
+        Command::Bookmark { chat, from } => {
+            let from = from.as_ref().map(|(id, client_id)| (id.as_str(), client_id.as_str()));
+            if let Err(error) = client.bookmark(&chat, from).await {
+                emit.error("marking the chat", &error);
+            }
+        }
+        Command::SearchUsers(query) => match client.search_users(&query).await {
+            Ok(users) => emit.send(Event::SearchResults { query, users }),
+            Err(error) => log::warn!("searching people: {error:#}"),
+        },
+        Command::Presence(mris) => match client.presence(&mris).await {
+            Ok(presence) => emit.send(Event::Presence(presence)),
+            Err(error) => log::debug!("presence: {error:#}"),
+        },
+        Command::Activity => match client.activity().await {
+            Ok(items) => emit.send(Event::Activity(items)),
+            Err(error) => log::warn!("activity: {error:#}"),
         },
         Command::Edit { chat, id, html } => {
             if let Err(error) = client.edit(&chat, &id, &html, &name).await {
@@ -260,6 +356,12 @@ fn handle_push(push: Push, me: &str, emit: &Emit) {
         Push::Resync => emit.send(Event::Live(false)),
         Push::Message { resource, update } => {
             let Some(chat) = chat_of(&resource) else { return };
+            if chat == "48:notifications" {
+                if let Some(item) = Activity::from_json(&resource) {
+                    emit.send(Event::ActivityItem(item));
+                }
+                return;
+            }
             let kind = resource["messagetype"].as_str().unwrap_or_default();
             if kind == "Control/Typing" {
                 let from = resource["from"].as_str().map(crate::model::mri_from_link).unwrap_or_default();

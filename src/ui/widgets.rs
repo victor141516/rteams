@@ -52,6 +52,74 @@ pub fn presence_dot(ui: &Ui, center: Pos2, radius: f32, ring: Color32) {
     ui.painter().line_segment([center + vec2(-s * 0.2, s * 0.8), center + vec2(s, -s * 0.7)], stroke);
 }
 
+/// The emoji the pickers offer.
+const EMOJI: [&str; 40] = [
+    "😀", "😃", "😄", "😁", "😆", "😅", "😂", "🤣", "😊", "😇", "🙂", "😉", "😍", "🥰", "😘", "😋", "😜", "🤪", "😎", "🤩",
+    "🥳", "😏", "😒", "😞", "😢", "😭", "😤", "😠", "😱", "🤔", "🤗", "🙄", "😴", "👍", "👎", "👏", "🙏", "❤️", "🔥", "🎉",
+];
+
+/// A grid of emoji; the one clicked.
+pub fn emoji_grid(ui: &mut Ui, salt: &str) -> Option<&'static str> {
+    let mut picked = None;
+    ui.set_width(8.0 * 34.0);
+    egui::Grid::new(("emoji-grid", salt)).spacing(vec2(2.0, 2.0)).show(ui, |ui| {
+        for (index, emoji) in EMOJI.iter().enumerate() {
+            let (rect, response) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
+            if response.hovered() {
+                ui.painter().rect_filled(rect, CornerRadius::same(4), theme::ROW_SELECTED);
+            }
+            ui.painter()
+                .text(rect.center(), Align2::CENTER_CENTER, *emoji, theme::regular(20.0), theme::TEXT);
+            if named(response, emoji).clicked() {
+                picked = Some(*emoji);
+                ui.close();
+            }
+            if index % 8 == 7 {
+                ui.end_row();
+            }
+        }
+    });
+    picked
+}
+
+/// Teams' presence badge on a picture: a green check (available), red
+/// (busy), red with a bar (do not disturb), yellow clock (away), or a grey
+/// ring with a cross (offline).
+pub fn presence_badge(ui: &Ui, center: Pos2, radius: f32, presence: crate::teams::api::Presence, ring: Color32) {
+    use crate::teams::api::Presence;
+    if presence == Presence::Available {
+        presence_dot(ui, center, radius, ring);
+        return;
+    }
+    let painter = ui.painter();
+    painter.circle_filled(center, radius + 1.5, ring);
+    match presence {
+        Presence::Busy => {
+            painter.circle_filled(center, radius, theme::BUSY);
+        }
+        Presence::DoNotDisturb => {
+            painter.circle_filled(center, radius, theme::BUSY);
+            painter.line_segment(
+                [center - vec2(radius * 0.5, 0.0), center + vec2(radius * 0.5, 0.0)],
+                Stroke::new(1.5, ring),
+            );
+        }
+        Presence::Away => {
+            painter.circle_filled(center, radius, theme::AWAY);
+            let stroke = Stroke::new(1.2, ring);
+            painter.line_segment([center, center + vec2(0.0, -radius * 0.55)], stroke);
+            painter.line_segment([center, center + vec2(radius * 0.45, radius * 0.25)], stroke);
+        }
+        Presence::Offline | Presence::Available => {
+            painter.circle_stroke(center, radius - 0.75, Stroke::new(1.2, theme::MUTED));
+            let s = radius * 0.4;
+            let stroke = Stroke::new(1.1, theme::MUTED);
+            painter.line_segment([center + vec2(-s, -s), center + vec2(s, s)], stroke);
+            painter.line_segment([center + vec2(-s, s), center + vec2(s, -s)], stroke);
+        }
+    }
+}
+
 /// Names a painted control for screen readers, as egui's own widgets are
 /// named.
 pub fn named(response: Response, label: &str) -> Response {
@@ -233,6 +301,12 @@ pub fn separator_label(ms: i64) -> String {
 pub fn short_stamp(ms: i64) -> String {
     let when = local(ms);
     format!("{}/{} {}", when.month(), when.day(), time_label(ms))
+}
+
+/// A reply quote's time: "12/19/2026 7:15 PM".
+pub fn short_date_time(ms: i64) -> String {
+    let when = local(ms);
+    format!("{}/{}/{} {}", when.month(), when.day(), when.year(), time_label(ms))
 }
 
 pub fn same_day(a: i64, b: i64) -> bool {

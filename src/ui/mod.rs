@@ -1,6 +1,7 @@
 //! The window: the top bar, the app rail, the chat list and the open chat,
 //! laid out as Teams' web client.
 
+mod activity;
 mod chat;
 mod chatlist;
 mod composer;
@@ -57,13 +58,17 @@ fn workspace(ui: &mut Ui, state: &mut State, body: Rect) {
     let list = Rect::from_min_max(body.min, pos2(body.left() + LIST, body.bottom()));
     let mut child = ui.new_child(UiBuilder::new().max_rect(list).layout(Layout::top_down(Align::Min)));
     child.set_clip_rect(list);
-    chatlist::show(&mut child, state);
+    match state.app {
+        crate::state::App::Chat => chatlist::show(&mut child, state),
+        crate::state::App::Activity => activity::show(&mut child, state),
+    }
 
     let pane = Rect::from_min_max(pos2(list.right() + 2.0, body.top() + 4.0), body.max - vec2(8.0, 8.0));
     ui.painter().rect_filled(pane, CornerRadius::same(8), theme::PANE_BG);
     let mut child = ui.new_child(UiBuilder::new().max_rect(pane).layout(Layout::top_down(Align::Min)));
     child.set_clip_rect(pane);
     match state.current.clone() {
+        _ if state.new_chat.is_some() => chat::show_new(&mut child, state),
         Some(id) if state.chat(&id).is_some() => chat::show(&mut child, state, &id),
         _ => {
             child.painter().text(

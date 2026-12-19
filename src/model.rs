@@ -141,7 +141,8 @@ impl Chat {
             // ignores.
             hidden: value["isEmptyConversation"].as_bool().unwrap_or(false)
                 || value["isConversationDeleted"].as_bool().unwrap_or(false),
-            muted: value["isMuted"].as_bool().unwrap_or(false),
+            // Teams mutes a chat by turning its alerts off.
+            muted: value["alerts"].as_bool() == Some(false) || value["isMuted"].as_bool().unwrap_or(false),
             favorite: false,
             disabled: value["isDisabled"].as_bool().unwrap_or(false) || value["isMessagingDisabled"].as_bool().unwrap_or(false),
             last,
@@ -164,6 +165,17 @@ impl Chat {
             muted: false,
             favorite: true,
             disabled: false,
+        }
+    }
+
+    /// The chat being started with `mri`, until it exists.
+    pub fn draft(id: &str, me: &str, mri: &str) -> Self {
+        Self {
+            id: id.to_owned(),
+            kind: ChatKind::OneOnOne,
+            members: vec![me.to_owned(), mri.to_owned()],
+            favorite: false,
+            ..Self::notes(me)
         }
     }
 
@@ -199,6 +211,36 @@ impl Chat {
             time: message.time,
         });
         self.activity = self.activity.max(message.time);
+    }
+}
+
+/// An entry of the Activity feed (the `48:notifications` stream): who did
+/// what, and in which chat.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Activity {
+    pub id: String,
+    pub from: String,
+    pub name: String,
+    pub chat: String,
+    pub text: String,
+    pub time: i64,
+}
+
+impl Activity {
+    pub fn from_json(value: &Value) -> Option<Self> {
+        let chat = value["clumpId"].as_str().filter(|id| !id.is_empty())?.to_owned();
+        let content = value["content"].as_str().unwrap_or_default();
+        Some(Self {
+            id: value["id"].as_str().unwrap_or_default().to_owned(),
+            from: value["from"].as_str().map(mri_from_link).unwrap_or_default(),
+            name: value["imdisplayname"].as_str().unwrap_or_default().to_owned(),
+            chat,
+            text: html::plain(content).replace('\n', " "),
+            time: value["originalarrivaltime"]
+                .as_str()
+                .or_else(|| value["composetime"].as_str())
+                .map_or(0, parse_time),
+        })
     }
 }
 
@@ -281,6 +323,59 @@ pub enum Delivery {
     Failed,
 }
 
+/// A file shared in a message (Teams keeps it in OneDrive), with the
+/// picture of an image.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FileRef {
+    pub name: String,
+    /// Where it opens in the browser.
+    pub url: String,
+    pub preview: Option<ImagePreview>,
+}
+
+/// An image's preview on the media service.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImagePreview {
+    pub url: String,
+    pub width: f32,
+    pub height: f32,
+}
+
+fn files(value: &Value) -> Vec<FileRef> {
+    let parsed;
+    let list = match value {
+        Value::String(text) => {
+            parsed = serde_json::from_str::<Value>(text).unwrap_or_default();
+            &parsed
+        }
+        other => other,
+    };
+    list.as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let name = item["fileName"].as_str().or_else(|| item["title"].as_str())?.to_owned();
+                    let info = &item["fileInfo"];
+                    let url = info["shareUrl"]
+                        .as_str()
+                        .or_else(|| info["fileUrl"].as_str())
+                        .or_else(|| item["objectUrl"].as_str())
+                        .unwrap_or_default()
+                        .to_owned();
+                    let preview = &item["filePreview"];
+                    let preview = preview["previewUrl"].as_str().map(|url| ImagePreview {
+                        url: url.to_owned(),
+                        width: preview["previewWidth"].as_f64().unwrap_or(0.0) as f32,
+                        height: preview["previewHeight"].as_f64().unwrap_or(0.0) as f32,
+                    });
+                    Some(FileRef { name, url, preview })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Message {
     /// The server's id (its arrival time in milliseconds), or the client's
@@ -294,6 +389,7 @@ pub struct Message {
     pub edited: Option<i64>,
     pub body: Body,
     pub reactions: Vec<Reaction>,
+    pub files: Vec<FileRef>,
     pub delivery: Delivery,
 }
 
@@ -348,6 +444,7 @@ impl Message {
             time,
             edited,
             reactions: reactions(&properties["emotions"]),
+            files: if deleted { Vec::new() } else { files(&properties["files"]) },
             body,
             delivery: Delivery::Sent,
         })
@@ -416,6 +513,20 @@ pub fn reaction_emoji(key: &str) -> String {
             }
         }
     }
+}
+
+/// The reaction key Teams gives an emoji: one of its six names, or the code
+/// points and the emoji's name, like `1f600_grinningface`.
+pub fn reaction_key(emoji: &str) -> String {
+    let named = [("👍", "like"), ("❤️", "heart"), ("😆", "laugh"), ("😮", "surprised"), ("😢", "sad"), ("😠", "angry")];
+    if let Some((_, key)) = named.iter().find(|(e, _)| *e == emoji) {
+        return (*key).to_owned();
+    }
+    let codes: Vec<String> = emoji.chars().filter(|c| *c != '\u{fe0f}').map(|c| format!("{:x}", c as u32)).collect();
+    let name: String = emojis::get(emoji)
+        .map(|e| e.name().chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_lowercase())
+        .unwrap_or_default();
+    format!("{}_{name}", codes.join("-"))
 }
 
 /// The text of a `ThreadActivity/*` message, or `None` to leave it out.
@@ -523,6 +634,10 @@ mod tests {
     fn reaction_keys_become_emoji() {
         assert_eq!(reaction_emoji("like"), "👍");
         assert_eq!(reaction_emoji("1f600_grinningface"), "😀");
+        // Picked emoji get Teams' keys, which read back as the same emoji.
+        assert_eq!(reaction_key("❤️"), "heart");
+        assert_eq!(reaction_key("😀"), "1f600_grinningface");
+        assert_eq!(reaction_emoji(&reaction_key("🎉")), "🎉");
         assert_eq!(duration_label(26), "26s");
         assert_eq!(duration_label(4046), "1h 7m 26s");
     }
