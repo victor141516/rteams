@@ -1,0 +1,324 @@
+//! The network side of the interface: commands go in, events come out, and
+//! every call runs on the tokio runtime so the window never waits on it.
+
+use std::collections::HashSet;
+use std::sync::mpsc;
+
+use serde_json::Value;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+
+use crate::auth::{self, Account, SignedOut};
+use crate::model::{Chat, Message, User};
+use crate::teams::api::Client;
+use crate::teams::trouter::{self, Push};
+
+#[derive(Debug)]
+pub enum Command {
+    /// The chat list again (after a reconnection, say).
+    Chats,
+    /// A chat's newest messages, or the page `older` links to.
+    Messages { chat: String, older: Option<String> },
+    Send { chat: String, html: String, client_id: String },
+    Edit { chat: String, id: String, html: String },
+    Delete { chat: String, id: String },
+    React { chat: String, id: String, key: String, add: bool },
+    MarkRead { chat: String, id: String, client_id: String },
+    Typing { chat: String },
+    /// Profiles of people not met yet.
+    Users(Vec<String>),
+}
+
+#[derive(Debug)]
+pub enum Event {
+    /// Signed in: who you are and your chats.
+    Ready { me: User, chats: Vec<Chat>, favorites: Vec<String> },
+    Chats { chats: Vec<Chat>, favorites: Vec<String> },
+    Messages { chat: String, messages: Vec<Message>, older: Option<String>, was_older: bool },
+    MessagesFailed { chat: String, error: String },
+    /// A message arrived or changed.
+    Message { chat: String, message: Message, update: bool },
+    /// A chat's read mark moved (here or on another device).
+    Horizon { chat: String, horizon: i64 },
+    Typing { chat: String, from: String, name: String },
+    Sent { chat: String, client_id: String, id: String },
+    SendFailed { chat: String, client_id: String, error: String },
+    Users(Vec<User>),
+    /// What pictures load with: the middle tier's cookie and the Skype
+    /// token.
+    ImageAuth { cookie: String, skype_token: String },
+    /// The push socket is up (`true`) or reconnecting.
+    Live(bool),
+    /// The refresh token was rotated: save it.
+    Account(Account),
+    /// The account must sign in again.
+    SignedOut(String),
+    Error(String),
+}
+
+pub struct Backend {
+    pub commands: UnboundedSender<Command>,
+    pub events: mpsc::Receiver<Event>,
+}
+
+impl Backend {
+    pub fn start(account: Account, runtime: &tokio::runtime::Handle, ctx: egui::Context) -> Self {
+        let (commands, receiver) = unbounded_channel();
+        let (sender, events) = mpsc::channel();
+        let emit = Emit { sender, ctx };
+        runtime.spawn(run(Client::new(account), receiver, emit));
+        Self { commands, events }
+    }
+
+    pub fn send(&self, command: Command) {
+        let _ = self.commands.send(command);
+    }
+}
+
+#[derive(Clone)]
+struct Emit {
+    sender: mpsc::Sender<Event>,
+    ctx: egui::Context,
+}
+
+impl Emit {
+    fn send(&self, event: Event) {
+        let _ = self.sender.send(event);
+        self.ctx.request_repaint();
+    }
+
+    /// Reports a failed call, or the end of the session when the refresh
+    /// token stopped working.
+    fn error(&self, what: &str, error: &anyhow::Error) {
+        if let Some(signed_out) = error.downcast_ref::<SignedOut>() {
+            self.send(Event::SignedOut(signed_out.0.clone()));
+        } else {
+            log::warn!("{what}: {error:#}");
+            self.send(Event::Error(format!("{what}: {error}")));
+        }
+    }
+}
+
+async fn run(client: Client, mut commands: UnboundedReceiver<Command>, emit: Emit) {
+    let me = match start(&client).await {
+        Ok((me, chats, favorites)) => {
+            emit.send(Event::Ready { me: me.clone(), chats, favorites });
+            me
+        }
+        Err(error) => {
+            emit.error("signing in", &error);
+            return;
+        }
+    };
+    let mut saved = client.account().await.refresh_token;
+    emit.send(Event::Account(client.account().await));
+    {
+        let client = client.clone();
+        let emit = emit.clone();
+        tokio::spawn(async move {
+            match (client.picture_cookie().await, client.session().await) {
+                (Ok(cookie), Ok(session)) => emit.send(Event::ImageAuth {
+                    cookie,
+                    skype_token: session.skype_token.value,
+                }),
+                (Err(error), _) | (_, Err(error)) => log::warn!("picture cookie: {error:#}"),
+            }
+        });
+    }
+    let (push_tx, mut push_rx) = unbounded_channel();
+    tokio::spawn(trouter::run(client.clone(), push_tx));
+    let mut asked: HashSet<String> = HashSet::from([me.mri.clone()]);
+
+    loop {
+        tokio::select! {
+            command = commands.recv() => {
+                let Some(command) = command else { return };
+                if let Command::Users(mris) = &command {
+                    let fresh: Vec<String> = mris.iter().filter(|mri| asked.insert((*mri).clone())).cloned().collect();
+                    if fresh.is_empty() {
+                        continue;
+                    }
+                    tokio::spawn(users(client.clone(), fresh, emit.clone()));
+                    continue;
+                }
+                tokio::spawn(handle(client.clone(), command, me.display_name.clone(), emit.clone()));
+            }
+            push = push_rx.recv() => {
+                let Some(push) = push else { continue };
+                handle_push(push, &me.mri, &emit);
+            }
+        }
+        // Keep the rotated refresh token for the next launch.
+        let account = client.account().await;
+        if account.refresh_token != saved {
+            saved = account.refresh_token.clone();
+            emit.send(Event::Account(account));
+        }
+    }
+}
+
+async fn start(client: &Client) -> anyhow::Result<(User, Vec<Chat>, Vec<String>)> {
+    let me = client.my_profile().await?;
+    let (chats, favorites) = client.chats().await?;
+    Ok((me, chats, favorites))
+}
+
+async fn users(client: Client, mris: Vec<String>, emit: Emit) {
+    let mut found = Vec::new();
+    for mri in mris {
+        match client.user(&mri).await {
+            Ok(user) => found.push(user),
+            Err(error) => log::debug!("profile of {mri}: {error:#}"),
+        }
+    }
+    if !found.is_empty() {
+        emit.send(Event::Users(found));
+    }
+}
+
+async fn handle(client: Client, command: Command, name: String, emit: Emit) {
+    match command {
+        Command::Chats => match client.chats().await {
+            Ok((chats, favorites)) => emit.send(Event::Chats { chats, favorites }),
+            Err(error) => emit.error("loading chats", &error),
+        },
+        Command::Messages { chat, older } => {
+            let was_older = older.is_some();
+            match client.messages(&chat, older.as_deref()).await {
+                Ok(page) => emit.send(Event::Messages {
+                    chat,
+                    messages: page.messages,
+                    older: page.older,
+                    was_older,
+                }),
+                Err(error) => {
+                    if error.downcast_ref::<SignedOut>().is_some() {
+                        emit.error("loading messages", &error);
+                    } else {
+                        log::warn!("messages of {chat}: {error:#}");
+                        emit.send(Event::MessagesFailed { chat, error: error.to_string() });
+                    }
+                }
+            }
+        }
+        Command::Send { chat, html, client_id } => match client.send(&chat, &html, &client_id, &name).await {
+            Ok(id) => emit.send(Event::Sent { chat, client_id, id }),
+            Err(error) => emit.send(Event::SendFailed {
+                chat,
+                client_id,
+                error: error.to_string(),
+            }),
+        },
+        Command::Edit { chat, id, html } => {
+            if let Err(error) = client.edit(&chat, &id, &html, &name).await {
+                emit.error("editing the message", &error);
+            }
+        }
+        Command::Delete { chat, id } => {
+            if let Err(error) = client.delete(&chat, &id).await {
+                emit.error("deleting the message", &error);
+            }
+        }
+        Command::React { chat, id, key, add } => {
+            if let Err(error) = client.react(&chat, &id, &key, add).await {
+                emit.error("reacting", &error);
+            }
+        }
+        Command::MarkRead { chat, id, client_id } => {
+            if let Err(error) = client.mark_read(&chat, &id, &client_id).await {
+                log::debug!("marking {chat} read: {error:#}");
+            }
+        }
+        Command::Typing { chat } => {
+            if let Err(error) = client.typing(&chat, &name).await {
+                log::debug!("typing in {chat}: {error:#}");
+            }
+        }
+        Command::Users(_) => {}
+    }
+}
+
+/// The chat a notification is about, from its id or its link.
+fn chat_of(resource: &Value) -> Option<String> {
+    resource["conversationid"]
+        .as_str()
+        .or_else(|| resource["conversationId"].as_str())
+        .map(str::to_owned)
+        .or_else(|| {
+            resource["conversationLink"]
+                .as_str()
+                .and_then(|link| link.rsplit_once("/conversations/"))
+                .map(|(_, id)| id.split('/').next().unwrap_or(id).to_owned())
+        })
+}
+
+fn handle_push(push: Push, me: &str, emit: &Emit) {
+    match push {
+        Push::Connected => {
+            log::info!("trouter: connected");
+            emit.send(Event::Live(true));
+        }
+        Push::Resync => emit.send(Event::Live(false)),
+        Push::Message { resource, update } => {
+            let Some(chat) = chat_of(&resource) else { return };
+            let kind = resource["messagetype"].as_str().unwrap_or_default();
+            if kind == "Control/Typing" {
+                let from = resource["from"].as_str().map(crate::model::mri_from_link).unwrap_or_default();
+                if from != me {
+                    emit.send(Event::Typing {
+                        chat,
+                        name: resource["imdisplayname"].as_str().unwrap_or_default().to_owned(),
+                        from,
+                    });
+                }
+                return;
+            }
+            if let Some(message) = Message::from_json(&resource) {
+                log::debug!("trouter: message {} in {chat} (update: {update})", message.id);
+                emit.send(Event::Message { chat, message, update });
+            }
+        }
+        Push::Conversation(resource) => {
+            let Some(chat) = resource["id"].as_str().map(str::to_owned) else { return };
+            // `id;time;client id` of the newest message read.
+            if let Some(horizon) = resource["properties"]["consumptionhorizon"]
+                .as_str()
+                .and_then(|value| value.split(';').next())
+                .and_then(|id| id.parse::<i64>().ok())
+            {
+                emit.send(Event::Horizon { chat, horizon });
+            }
+        }
+    }
+}
+
+/// Starts signing in: a device code to show, and a task that waits for the
+/// person to approve it in the browser.
+pub fn start_sign_in(runtime: &tokio::runtime::Handle, ctx: egui::Context) -> mpsc::Receiver<SignIn> {
+    let (tx, rx) = mpsc::channel();
+    runtime.spawn(async move {
+        let http = auth::http();
+        let send = |step: SignIn| {
+            let _ = tx.send(step);
+            ctx.request_repaint();
+        };
+        let code = match auth::start_device_code(&http).await {
+            Ok(code) => code,
+            Err(error) => {
+                send(SignIn::Failed(format!("{error:#}")));
+                return;
+            }
+        };
+        send(SignIn::Code(code.clone()));
+        match auth::finish_device_code(&http, &code).await {
+            Ok(account) => send(SignIn::Done(account)),
+            Err(error) => send(SignIn::Failed(format!("{error:#}"))),
+        }
+    });
+    rx
+}
+
+pub enum SignIn {
+    Code(auth::DeviceCode),
+    Done(Account),
+    Failed(String),
+}

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=rteams
+Comment=A fast, native Microsoft Teams client
+Exec=rteams
+Icon=rteams
+Terminal=false
+Categories=Network;InstantMessaging;Chat;
+StartupWMClass=rteams
