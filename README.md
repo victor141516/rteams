@@ -23,14 +23,15 @@ accounts** (Teams free / Teams for home).
 
 - ⚡ Native. egui/eframe (glow), tokio and [fastframe](https://github.com/crmne/fastframe); no Electron, no webview.
 - 🎨 Familiar. Teams' dark theme and layout: the app rail (Activity and Chat, with the unread count), the chat list with Favorites and Chats, the Unread / Meeting chats / Unmuted filters, your chat with yourself.
-- 🗂️ Chat options from each chat's "⋯" or right-click: mark as read or unread, favorite, mute.
+- 🗂️ Chat options from each chat's "⋯" or right-click: mark as read or unread, favorite, mute, hide (until its next message).
 - 🆕 New chats (Ctrl+N): look people up by name or email; your chat with them opens if you have one.
 - 🟢 Presence on pictures (available, busy, away, offline) and a profile card when you click someone's picture.
 - 💬 Chats as Teams draws them: bubbles grouped by sender (yours at the right in Teams' purple), pictures, day and time separators, "Now chatting with …", call and meeting lines ("Meeting ended: 1h 11s"), people joining.
 - ✍️ Rich text. Bold, italic, strikethrough, code, quotes, lists, links, mentions and emoji; Skype's `(wave)` emoticons; the composer takes `**bold**`, `_italic_`, `~~strike~~` and `` `code` ``.
 - 👍 Reactions: Teams' four from the hover bar, more from its picker or the right-click menu, or toggle any reaction on a message.
 - ↩️ Replies with Teams' quote, `@` mentions in group and meeting chats, and "Mark as unread" from a message.
-- 🖼️ Images: send them from the composer or by dropping them on the window; shared files and images show in the bubbles.
+- 🖼️ Images: send them from the composer, by pasting (Ctrl+V) or by dropping them on the window; shared files and images show in the bubbles.
+- 🔗 Link previews: the cards Teams attaches show under the message, and your messages get one for their first link.
 - ✏️ Edit (or ↑ in an empty composer) and delete your messages, copy any message's text.
 - 🔴 Real time over Trouter, Teams' push socket: new and edited messages, typing, read marks from your other devices, with catch-up after reconnecting.
 - ✅ Read marks: what you open is marked read, and the "Sent" mark on your newest message.

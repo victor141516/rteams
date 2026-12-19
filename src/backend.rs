@@ -32,6 +32,8 @@ pub enum Command {
     Users(Vec<String>),
     Favorite { chat: String, add: bool },
     Mute { chat: String, muted: bool },
+    /// Hides the chat (and its history) until its next message.
+    Hide { chat: String, at: i64 },
     /// Marks the chat unread from that message on, or (`None`) clears
     /// that mark.
     Bookmark { chat: String, from: Option<(String, String)> },
@@ -284,6 +286,11 @@ async fn handle(client: Client, command: Command, name: String, emit: Emit) {
         Command::Mute { chat, muted } => {
             if let Err(error) = client.mute(&chat, muted).await {
                 emit.error(if muted { "muting" } else { "unmuting" }, &error);
+            }
+        }
+        Command::Hide { chat, at } => {
+            if let Err(error) = client.hide(&chat, at).await {
+                emit.error("hiding the chat", &error);
             }
         }
         Command::Bookmark { chat, from } => {

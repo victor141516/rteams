@@ -502,6 +502,23 @@ impl State {
         });
     }
 
+    /// Hides the chat and its history until its next message, as Teams'
+    /// "Hide".
+    pub fn hide(&mut self, chat: &str) {
+        let at = chrono::Utc::now().timestamp_millis();
+        if let Some(entry) = self.chats.iter_mut().find(|c| c.id == chat) {
+            entry.hidden = true;
+            entry.history_hidden = at;
+        }
+        if self.current.as_deref() == Some(chat) {
+            self.current = None;
+        }
+        self.backend.send(Command::Hide {
+            chat: chat.to_owned(),
+            at,
+        });
+    }
+
     pub fn set_muted(&mut self, chat: &str, muted: bool) {
         if let Some(entry) = self.chats.iter_mut().find(|c| c.id == chat) {
             entry.muted = muted;
@@ -637,6 +654,19 @@ impl State {
         });
     }
 
+    /// Sends an image pasted from the clipboard.
+    pub fn send_pasted_image(&mut self, chat: &str, image: &egui::ColorImage) {
+        let [width, height] = image.resolution();
+        let pixels: Vec<u8> = image.pixels().iter().flat_map(|pixel| pixel.to_srgba_unmultiplied()).collect();
+        let mut png = Vec::new();
+        let encoded = image::RgbaImage::from_raw(width as u32, height as u32, pixels)
+            .map(|picture| picture.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png));
+        match encoded {
+            Some(Ok(())) => self.send_image_bytes(chat, "image.png".to_owned(), png, width as u32, height as u32),
+            _ => self.notice = Some(("Couldn't read the pasted image".to_owned(), self.now)),
+        }
+    }
+
     /// Sends an image file (answering the message being replied to).
     pub fn send_image(&mut self, chat: &str, path: &std::path::Path) {
         let bytes = match std::fs::read(path) {
@@ -658,6 +688,12 @@ impl State {
             }
         };
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "image.png".into());
+        self.send_image_bytes(chat, name, bytes, width, height);
+    }
+
+    /// Sends an image (answering the message being replied to), shown as
+    /// "Sending …" until it is up.
+    fn send_image_bytes(&mut self, chat: &str, name: String, bytes: Vec<u8>, width: u32, height: u32) {
         let (mut message, outgoing) = self.outgoing(chat, "");
         if let crate::model::Body::Rich(blocks) = &mut message.body {
             blocks.insert(0, crate::html::Block::Paragraph(vec![crate::html::Span {
@@ -701,10 +737,12 @@ impl State {
             body: crate::model::Body::Rich(crate::html::parse(&html)),
             reactions: Vec::new(),
             files: Vec::new(),
+            links: Vec::new(),
             delivery: Delivery::Sending,
         };
         let outgoing = Outgoing {
             mentions: if mentions.is_empty() { String::new() } else { crate::html::mentions_property(&mentions) },
+            link: crate::html::first_link(text).map(str::to_owned),
             html,
             objects: Vec::new(),
         };

@@ -12,13 +12,14 @@
 //! - `RTEAMS_HOVER=id` draws the message `id` (`last` for the newest) as
 //!   if the pointer were on it, with its toolbar.
 //! - `RTEAMS_IMAGE=path` sends the image at `path` to the open chat (a
-//!   real message too).
+//!   real message too); `RTEAMS_PASTE=path` sends it as if pasted.
 //! - `RTEAMS_SHOW=view` opens `me-menu` (your picture's menu), `emoji`
 //!   (the composer's emoji), `edit` (editing your newest message),
 //!   `reply` (answering the newest message), `chat-menu` (the open chat's
 //!   options), `message-menu` (the hovered message's menu, with
 //!   `RTEAMS_HOVER`), `reactions` (its other reactions), `activity` (the
-//!   Activity feed), `new:name` (starting a chat, looking for `name`) or
+//!   Activity feed), `new:name` (starting a chat, looking for `name`),
+//!   `hide` (hides the open chat, for real) or
 //!   `filter:unread|meetings|unmuted` (a chat list filter).
 //!
 //! The window opens without taking the keyboard focus.
@@ -36,6 +37,7 @@ pub struct Snapshot {
     draft: Option<String>,
     send: Option<String>,
     image: Option<PathBuf>,
+    paste: Option<PathBuf>,
     show: Option<String>,
     hover: Option<String>,
     wait: f64,
@@ -64,6 +66,7 @@ impl Snapshot {
             draft: std::env::var("RTEAMS_DRAFT").ok().map(|text| text.replace("\\n", "\n")),
             send: std::env::var("RTEAMS_SEND").ok().map(|text| text.replace("\\n", "\n")),
             image: std::env::var_os("RTEAMS_IMAGE").map(PathBuf::from),
+            paste: std::env::var_os("RTEAMS_PASTE").map(PathBuf::from),
             show: std::env::var("RTEAMS_SHOW").ok(),
             hover: std::env::var("RTEAMS_HOVER").ok(),
             wait: std::env::var("RTEAMS_WAIT").ok().and_then(|s| s.parse().ok()).unwrap_or(1.5),
@@ -149,6 +152,22 @@ impl Snapshot {
         }
         if let Some(path) = self.image.take() {
             state.send_image(&current, &path);
+        }
+        if let Some(path) = self.paste.take() {
+            match image::open(&path) {
+                Ok(picture) => {
+                    let picture = picture.to_rgba8();
+                    let size = [picture.width() as usize, picture.height() as usize];
+                    state.send_pasted_image(&current, &egui::ColorImage::from_rgba_unmultiplied(size, &picture));
+                }
+                Err(error) => log::error!("snapshot: {error}"),
+            }
+        }
+        if self.show.as_deref() == Some("hide") {
+            self.show = None;
+            state.hide(&current);
+            self.settle(now, true, ctx);
+            return;
         }
         // Wait for what was sent to arrive.
         if state

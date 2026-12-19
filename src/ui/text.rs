@@ -26,7 +26,11 @@ enum Item {
         links: Vec<(Range<usize>, String)>,
     },
     Fill { rect: Rect, color: Color32 },
-    Image { rect: Rect, url: String },
+    /// A picture, showing the `uv` part of it (all of it but in link
+    /// cards, which crop it to fill their corner).
+    Image { rect: Rect, url: String, uv: Rect },
+    /// An area that opens `url` when clicked (a link's card).
+    Link { rect: Rect, url: String },
 }
 
 /// The colours the text takes in a bubble.
@@ -148,6 +152,54 @@ fn block_layout(ui: &Ui, block: &Block, x: f32, y: f32, max_width: f32, palette:
             laid.size.x = laid.size.x.max(rect.right());
             rect.bottom()
         }
+        Block::Card(card) => {
+            // Teams' link card: the picture at the left, then the title,
+            // the description and the site.
+            const HEIGHT: f32 = 104.0;
+            const PICTURE: f32 = 130.0;
+            let width = (max_width - x).min(440.0);
+            let rect = Rect::from_min_size(pos2(x, y), vec2(width, HEIGHT));
+            laid.items.push(Item::Fill {
+                rect,
+                color: theme::LINK_CARD,
+            });
+            let mut left = x + 12.0;
+            if let Some((url, w, h)) = &card.image {
+                laid.items.push(Item::Image {
+                    rect: Rect::from_min_size(rect.min, vec2(PICTURE, HEIGHT)),
+                    url: url.clone(),
+                    uv: cover(*w, *h, PICTURE / HEIGHT),
+                });
+                left = x + PICTURE + 12.0;
+            }
+            let text_width = (rect.right() - left - 12.0).max(40.0);
+            let title = clipped(ui, &card.title, theme::semibold(14.0), theme::TEXT, text_width, 1);
+            let description = clipped(ui, &card.description, theme::regular(12.0), theme::TEXT, text_width, 2);
+            let site = card.url.split("://").nth(1).and_then(|rest| rest.split('/').next()).unwrap_or_default();
+            let site = clipped(ui, site.trim_start_matches("www."), theme::regular(12.0), theme::MUTED, text_width, 1);
+            let title_height = title.size().y;
+            laid.items.push(Item::Text {
+                offset: vec2(left, y + 12.0),
+                galley: title,
+                links: Vec::new(),
+            });
+            laid.items.push(Item::Text {
+                offset: vec2(left, y + 16.0 + title_height),
+                galley: description,
+                links: Vec::new(),
+            });
+            laid.items.push(Item::Text {
+                offset: vec2(left, rect.bottom() - 12.0 - site.size().y),
+                galley: site,
+                links: Vec::new(),
+            });
+            laid.items.push(Item::Link {
+                rect,
+                url: card.url.clone(),
+            });
+            laid.size.x = laid.size.x.max(rect.right());
+            rect.bottom()
+        }
         Block::Image { url, width, height } => {
             let (w, h) = if *width > 0.0 && *height > 0.0 {
                 let scale = (IMAGE_MAX / width.max(*height)).min(1.0).min((max_width - x) / width);
@@ -156,11 +208,39 @@ fn block_layout(ui: &Ui, block: &Block, x: f32, y: f32, max_width: f32, palette:
                 (IMAGE_MAX.min(max_width - x), IMAGE_MAX * 0.6)
             };
             let rect = Rect::from_min_size(pos2(x, y), vec2(w, h));
-            laid.items.push(Item::Image { rect, url: url.clone() });
+            laid.items.push(Item::Image {
+                rect,
+                url: url.clone(),
+                uv: Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            });
             laid.size.x = laid.size.x.max(rect.right());
             rect.bottom()
         }
     }
+}
+
+/// The part of a `width`×`height` picture that fills a box of `aspect`
+/// (width over height) without stretching it.
+fn cover(width: f32, height: f32, aspect: f32) -> Rect {
+    if width <= 0.0 || height <= 0.0 {
+        return Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    }
+    let picture = width / height;
+    if picture > aspect {
+        let keep = aspect / picture;
+        Rect::from_min_max(pos2((1.0 - keep) / 2.0, 0.0), pos2((1.0 + keep) / 2.0, 1.0))
+    } else {
+        let keep = picture / aspect;
+        Rect::from_min_max(pos2(0.0, (1.0 - keep) / 2.0), pos2(1.0, (1.0 + keep) / 2.0))
+    }
+}
+
+/// `text` in at most `rows` lines of `width`, ending in "…" when cut.
+fn clipped(ui: &Ui, text: &str, font: egui::FontId, color: Color32, width: f32, rows: usize) -> Arc<Galley> {
+    let mut job = LayoutJob::simple(text.to_owned(), font, color, width);
+    job.wrap.max_rows = rows;
+    job.wrap.overflow_character = Some('…');
+    ui.fonts_mut(|fonts| fonts.layout_job(job))
 }
 
 /// `text` cut to `max` characters with an ellipsis.
@@ -234,12 +314,23 @@ pub fn paint(ui: &mut Ui, laid: &Laid, origin: egui::Pos2, id: Id) {
                 ui.painter()
                     .rect_filled(rect.translate(origin.to_vec2()), CornerRadius::same(4), *color);
             }
-            Item::Image { rect, url } => {
+            Item::Link { rect, url } => {
+                let response = ui
+                    .interact(rect.translate(origin.to_vec2()), id.with(index), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(url.as_str());
+                if response.clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                }
+            }
+            Item::Image { rect, url, uv } => {
                 let rect = rect.translate(origin.to_vec2());
                 ui.put(
                     rect,
                     egui::Image::new(url.as_str())
+                        .uv(*uv)
                         .corner_radius(6.0)
+                        .maintain_aspect_ratio(false)
                         .fit_to_exact_size(rect.size())
                         .show_loading_spinner(true),
                 );

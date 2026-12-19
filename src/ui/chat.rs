@@ -273,8 +273,14 @@ fn message_list(ui: &mut Ui, state: &mut State, chat: &crate::model::Chat) {
         );
         return;
     }
-    let messages: Vec<Message> = history.messages.clone();
-    let has_older = history.older.is_some();
+    // A chat you hid shows only what came after.
+    let messages: Vec<Message> = history
+        .messages
+        .iter()
+        .filter(|message| message.time > chat.history_hidden)
+        .cloned()
+        .collect();
+    let has_older = history.older.is_some() && history.messages.first().is_none_or(|m| m.time > chat.history_hidden);
     let loading_older = history.loading_older;
     let mut wants_older = false;
     let scroll = ScrollArea::vertical()

@@ -152,6 +152,10 @@ pub fn chat_menu(ui: &mut Ui, state: &mut State, chat: &Chat) {
             state.set_muted(&chat.id, !chat.muted);
             ui.close();
         }
+        if widgets::menu_item(ui, Some(Icon::Hide), "Hide", theme::TEXT).clicked() {
+            state.hide(&chat.id);
+            ui.close();
+        }
     }
 }
 

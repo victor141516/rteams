@@ -37,6 +37,8 @@ pub const CODE_BG: Color32 = Color32::from_rgb(0x1f, 0x1f, 0x1f);
 pub const QUOTE_BAR: Color32 = Color32::from_rgb(0x70, 0x70, 0x70);
 /// Behind a reply's quote, in either bubble.
 pub const QUOTE_BG: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 90);
+/// Behind a link's preview card.
+pub const LINK_CARD: Color32 = Color32::from_rgb(0x1f, 0x1f, 0x1f);
 pub const REACTION_BG: Color32 = Color32::from_rgb(0x33, 0x33, 0x33);
 pub const REACTION_MINE: Color32 = Color32::from_rgb(0x44, 0x47, 0x91);
 pub const PRESENCE: Color32 = Color32::from_rgb(0x6b, 0xb7, 0x00);
@@ -109,6 +111,7 @@ fastframe_icons::icons! {
         Unstar => "unstar",
         Unread => "unread",
         Read => "read",
+        Hide => "hide",
         VideoSmall => "video-small",
         CalendarSmall => "calendar-small",
         Search => "search",

@@ -163,6 +163,23 @@ pub fn show(ui: &mut Ui, state: &mut State, chat: &Chat) {
             });
     }
 
+    // An image pasted (Ctrl+V) goes out as it is.
+    if focused && !starting_chat(chat) {
+        let pasted: Vec<std::sync::Arc<egui::ColorImage>> = ui.input(|input| {
+            input
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    egui::Event::PasteImage(image) => Some(image.clone()),
+                    _ => None,
+                })
+                .collect()
+        });
+        for image in pasted {
+            state.send_pasted_image(&chat.id, &image);
+        }
+    }
+
     // Enter sends; Shift+Enter breaks the line.
     let mut send = false;
     if focused {
@@ -190,7 +207,7 @@ pub fn show(ui: &mut Ui, state: &mut State, chat: &Chat) {
     let mut child = ui.new_child(UiBuilder::new().max_rect(emoji));
     let response = widgets::icon_button(&mut child, Icon::Emoji, 20.0, 32.0, theme::MUTED, "Emoji");
     emoji_popup(ui, state, chat, &response);
-    let starting = chat.id.starts_with("new:");
+    let starting = starting_chat(chat);
     let x = if starting {
         x
     } else {
@@ -263,6 +280,11 @@ pub fn show(ui: &mut Ui, state: &mut State, chat: &Chat) {
     if !ui.memory(|memory| memory.focused().is_some()) {
         ui.memory_mut(|memory| memory.request_focus(id));
     }
+}
+
+/// Whether `chat` is the one being started (it has no id yet).
+fn starting_chat(chat: &Chat) -> bool {
+    chat.id.starts_with("new:")
 }
 
 /// The people of a group or meeting chat whose name starts like the `@word`

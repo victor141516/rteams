@@ -134,12 +134,15 @@ fn bubble(
     };
     let deleted = matches!(message.body, Body::Deleted);
     let laid = match &message.body {
-        Body::Rich(blocks) if message.files.is_empty() => Some(text::layout(ui, blocks, max_width - 2.0 * PAD_X, palette)),
+        Body::Rich(blocks) if message.files.is_empty() && message.links.is_empty() => {
+            Some(text::layout(ui, blocks, max_width - 2.0 * PAD_X, palette))
+        }
         Body::Rich(blocks) => {
-            // Files shared with the message: images as pictures, others as
-            // links.
+            // Files shared with the message (images as pictures, others as
+            // links) and the previews of its links.
             let mut all = blocks.clone();
             all.extend(message.files.iter().map(file_block));
+            all.extend(message.links.iter().cloned().map(crate::html::Block::Card));
             Some(text::layout(ui, &all, max_width - 2.0 * PAD_X, palette))
         }
         _ => None,

@@ -30,6 +30,19 @@ pub enum Block {
     Image { url: String, width: f32, height: f32 },
     /// The message a reply answers, as Teams quotes it.
     Reply(Reply),
+    /// A link's preview card (from the message's properties, not its HTML).
+    Card(LinkCard),
+}
+
+/// A link's preview, as the sender's client attached it: the page's
+/// title, description and picture.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LinkCard {
+    pub url: String,
+    pub title: String,
+    pub description: String,
+    /// The picture's address and size.
+    pub image: Option<(String, f32, f32)>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -143,8 +156,103 @@ fn block_text(block: &Block, out: &mut String) {
             }
         }
         Block::Image { .. } => out.push_str("Image"),
+        Block::Card(card) => out.push_str(&card.title),
         Block::Reply(_) => {}
     }
+}
+
+/// The first web address typed in `text`.
+pub fn first_link(text: &str) -> Option<&str> {
+    text.match_indices("http").find_map(|(index, _)| {
+        let starts_word = text[..index].chars().next_back().is_none_or(|c| c.is_whitespace() || c == '(');
+        starts_word.then(|| link_at(&text[index..])).flatten()
+    })
+}
+
+/// The web address `text` starts with, without the punctuation that ends
+/// a sentence after it.
+fn link_at(text: &str) -> Option<&str> {
+    if !(text.starts_with("https://") || text.starts_with("http://")) {
+        return None;
+    }
+    let end = text.find(char::is_whitespace).unwrap_or(text.len());
+    let link = text[..end].trim_end_matches(['.', ',', ';', ':', '!', '?', ')', '\'', '"']);
+    (link.len() > "https://".len()).then_some(link)
+}
+
+/// The `links` property of a message whose first link has `card` as its
+/// preview, as Teams' web client attaches it.
+pub fn links_property(card: &LinkCard) -> String {
+    let mut preview = serde_json::json!({"title": card.title, "description": card.description});
+    if let Some((url, width, height)) = &card.image {
+        preview["previewurl"] = serde_json::json!(url);
+        preview["previewmeta"] = serde_json::json!({"height": *height as u32, "width": *width as u32});
+    }
+    serde_json::json!([{
+        "@type": "http://schema.skype.com/HyperLink",
+        "itemid": "0",
+        "url": card.url,
+        "previewenabled": true,
+        "preview": preview,
+    }])
+    .to_string()
+}
+
+/// The link previews a message's `links` (or newer `urlpreviews`) property
+/// carries.
+pub fn link_cards(links: &serde_json::Value, urlpreviews: &serde_json::Value) -> Vec<LinkCard> {
+    let list = |value: &serde_json::Value| -> Vec<serde_json::Value> {
+        match value {
+            serde_json::Value::String(text) => serde_json::from_str::<Vec<serde_json::Value>>(text).unwrap_or_default(),
+            serde_json::Value::Array(items) => items.clone(),
+            _ => Vec::new(),
+        }
+    };
+    let text = |value: &serde_json::Value| squash(value.as_str().unwrap_or_default());
+    let size = |meta: &serde_json::Value, key: &str| meta[key].as_f64().unwrap_or(0.0) as f32;
+    let mut cards: Vec<LinkCard> = list(links)
+        .iter()
+        .filter(|link| link["previewenabled"].as_bool() == Some(true))
+        .map(|link| {
+            let preview = &link["preview"];
+            LinkCard {
+                url: text(&link["url"]),
+                title: text(&preview["title"]),
+                description: text(&preview["description"]),
+                image: preview["previewurl"].as_str().filter(|url| url.starts_with("https://")).map(|url| {
+                    let meta = &preview["previewmeta"];
+                    (url.to_owned(), size(meta, "width"), size(meta, "height"))
+                }),
+            }
+        })
+        .collect();
+    cards.extend(list(urlpreviews).iter().map(|item| preview_card(&item["value"])));
+    cards.retain(|card| !card.url.is_empty() && !card.title.is_empty());
+    cards
+}
+
+/// A card from the link preview service's answer (`/v1/url/info`).
+pub fn preview_card(info: &serde_json::Value) -> LinkCard {
+    let text = |key: &str| squash(info[key].as_str().unwrap_or_default());
+    LinkCard {
+        url: text("url"),
+        title: text("title"),
+        description: text("description"),
+        image: info["thumbnail"].as_str().filter(|url| url.starts_with("https://")).map(|url| {
+            let meta = &info["thumbnail_meta"];
+            (
+                url.to_owned(),
+                meta["width"].as_f64().unwrap_or(0.0) as f32,
+                meta["height"].as_f64().unwrap_or(0.0) as f32,
+            )
+        }),
+    }
+}
+
+/// `text` with its runs of spaces and line breaks made single spaces (pages'
+/// titles come indented from their HTML).
+fn squash(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Text as typed, for a message that carries no markup (`Text`): a
@@ -348,6 +456,18 @@ fn markdown(line: &str) -> String {
     let mut rest = line;
     let mut previous: Option<char> = None;
     'outer: while !rest.is_empty() {
+        // Web addresses become links, as Teams' editor makes them.
+        if previous.is_none_or(|c| c.is_whitespace() || c == '(')
+            && let Some(link) = link_at(rest)
+        {
+            let link_html = escape(link);
+            out.push_str(&format!(
+                "<a href=\"{link_html}\" rel=\"noreferrer noopener\" title=\"{link_html}\" target=\"_blank\">{link_html}</a>"
+            ));
+            rest = &rest[link.len()..];
+            previous = link.chars().last();
+            continue;
+        }
         for (mark, tag) in MARKS {
             let Some(after) = rest.strip_prefix(mark) else { continue };
             // A pair: text right after the opening and before the closing,
@@ -873,5 +993,30 @@ x</pre><ul><li>uno</li><li>dos</li></ul><p><img itemtype="http://schema.skype.co
         assert_eq!(compose("**_ambas_**"), "<p><b><i>ambas</i></b></p>");
         assert_eq!(compose("mi_variable_larga"), "<p>mi_variable_larga</p>");
         assert_eq!(compose("hola (wave)"), "<p>hola 👋</p>");
+    }
+
+    #[test]
+    fn links_become_anchors_and_cards() {
+        // Underscores in an address are not italics, and the sentence's
+        // full stop stays out of it.
+        assert_eq!(
+            compose("mira https://x.y/a_b_c."),
+            "<p>mira <a href=\"https://x.y/a_b_c\" rel=\"noreferrer noopener\" title=\"https://x.y/a_b_c\" target=\"_blank\">https://x.y/a_b_c</a>.</p>"
+        );
+        assert_eq!(first_link("ver (https://a.b/c) y https://d.e"), Some("https://a.b/c"));
+        assert_eq!(first_link("nohttps://a.b ni http://"), None);
+
+        // What rteams attaches reads back as the same card.
+        let card = LinkCard {
+            url: "https://github.com/victor141516".into(),
+            title: "victor141516 - Overview".into(),
+            description: "185 repositories".into(),
+            image: Some(("https://urlp.asm.skype.com/v1/url/image/Thumbnail?url=x".into(), 240.0, 240.0)),
+        };
+        let links = serde_json::Value::String(links_property(&card));
+        assert_eq!(link_cards(&links, &serde_json::Value::Null), vec![card]);
+        // Previews turned off by the sender are left out.
+        let off = serde_json::json!([{"url": "https://a.b", "previewenabled": false, "preview": {"title": "A"}}]);
+        assert!(link_cards(&off, &serde_json::Value::Null).is_empty());
     }
 }

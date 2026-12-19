@@ -78,6 +78,9 @@ pub struct Chat {
     /// The newest message read, in milliseconds.
     pub horizon: i64,
     pub hidden: bool,
+    /// Until when the history was hidden ("Hide" in Teams), in
+    /// milliseconds: older messages are not shown.
+    pub history_hidden: i64,
     pub muted: bool,
     pub favorite: bool,
     /// Who can no longer be written to (a disabled chat).
@@ -118,6 +121,8 @@ impl Chat {
         });
         let horizon = value["consumptionHorizon"]["originalArrivalTime"].as_i64().unwrap_or(0);
         let created = value["createdAt"].as_str().map_or(0, parse_time);
+        let history_hidden = value["historyHiddenTime"].as_str().map_or(0, parse_time);
+        let last_time = last.as_ref().map_or(0, |last| last.time);
         Some(Self {
             kind,
             title: value["title"]
@@ -137,10 +142,12 @@ impl Chat {
             read: value["isRead"].as_bool().unwrap_or(true),
             horizon,
             // Teams' list leaves out chats without messages (meetings
-            // never written in) and deleted ones; its `hidden` flag it
-            // ignores.
+            // never written in), deleted ones and the ones you hid until
+            // their next message; its `hidden` flag it ignores.
             hidden: value["isEmptyConversation"].as_bool().unwrap_or(false)
-                || value["isConversationDeleted"].as_bool().unwrap_or(false),
+                || value["isConversationDeleted"].as_bool().unwrap_or(false)
+                || (history_hidden > 0 && last_time <= history_hidden),
+            history_hidden,
             // Teams mutes a chat by turning its alerts off.
             muted: value["alerts"].as_bool() == Some(false) || value["isMuted"].as_bool().unwrap_or(false),
             favorite: false,
@@ -162,6 +169,7 @@ impl Chat {
             read: true,
             horizon: 0,
             hidden: false,
+            history_hidden: 0,
             muted: false,
             favorite: true,
             disabled: false,
@@ -390,6 +398,8 @@ pub struct Message {
     pub body: Body,
     pub reactions: Vec<Reaction>,
     pub files: Vec<FileRef>,
+    /// The previews of the links in it.
+    pub links: Vec<html::LinkCard>,
     pub delivery: Delivery,
 }
 
@@ -445,6 +455,11 @@ impl Message {
             edited,
             reactions: reactions(&properties["emotions"]),
             files: if deleted { Vec::new() } else { files(&properties["files"]) },
+            links: if deleted {
+                Vec::new()
+            } else {
+                html::link_cards(&properties["links"], &properties["urlpreviews"])
+            },
             body,
             delivery: Delivery::Sent,
         })

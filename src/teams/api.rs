@@ -227,6 +227,30 @@ impl Client {
         Ok(())
     }
 
+    /// Hides the chat and the history before `at` (milliseconds), as
+    /// Teams' "Hide" does; its next message brings it back.
+    pub async fn hide(&self, chat: &str, at: i64) -> Result<()> {
+        self.set_property(chat, "unpinnedTime", json!({"unpinnedTime": at})).await?;
+        self.set_property(chat, "historyHiddenTime", json!({"historyHiddenTime": at.to_string()}))
+            .await
+    }
+
+    /// A link's preview from Teams' link preview service.
+    pub async fn url_preview(&self, url: &str) -> Result<crate::html::LinkCard> {
+        let session = self.session().await?;
+        let info: Value = self
+            .http
+            .get(reqwest::Url::parse_with_params(&format!("{URLP}/v1/url/info"), [("url", url)])?)
+            .header(reqwest::header::AUTHORIZATION, format!("skype_token {}", session.skype_token.value))
+            .header("x-ms-client-version", super::CLIENT_VERSION)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(crate::html::preview_card(&info))
+    }
+
     /// Mutes the chat (its alerts off), or unmutes it.
     pub async fn mute(&self, chat: &str, muted: bool) -> Result<()> {
         let body = json!({"alerts": if muted { "false" } else { "true" }});
@@ -388,6 +412,14 @@ impl Client {
         }
         if !outgoing.objects.is_empty() {
             body["amsreferences"] = json!(outgoing.objects);
+        }
+        // The first link's preview, if the service answers in time (Teams
+        // waits as long).
+        if let Some(link) = &outgoing.link
+            && let Ok(Ok(card)) = tokio::time::timeout(PREVIEW_WAIT, self.url_preview(link)).await
+            && !card.title.is_empty()
+        {
+            body["properties"]["links"] = json!(crate::html::links_property(&card));
         }
         let answer = self
             .chat_request(
@@ -604,6 +636,10 @@ impl Client {
 
 /// The media service holding images sent in chats.
 const AMS: &str = "https://experimental-api.asm.skype.com";
+/// Teams' link preview service.
+const URLP: &str = "https://urlp.asm.skype.com";
+/// How long a message waits for its link's preview.
+const PREVIEW_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// A message to send: its HTML, the people it mentions (as Teams lists
 /// them) and the media objects it shows.
@@ -612,6 +648,8 @@ pub struct Outgoing {
     pub html: String,
     pub mentions: String,
     pub objects: Vec<String>,
+    /// The link whose preview goes with the message.
+    pub link: Option<String>,
 }
 
 /// A path segment: chat ids and MRIs carry `:` and `@`, which the
