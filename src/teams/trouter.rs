@@ -20,7 +20,10 @@ use super::CLIENT_VERSION;
 use super::api::Client;
 
 const CONNECT_URL: &str = "wss://go.trouter.teams.microsoft.com/v4/c";
-const REGISTRAR_URL: &str = "https://edge.skype.com/registrar/prod/v2/registrations";
+/// Where personal accounts register for notifications (work accounts:
+/// Teams' own registrar).
+const PERSONAL_REGISTRAR: &str = "https://edge.skype.com/registrar/prod/v2/registrations";
+const WORK_REGISTRAR: &str = "https://teams.microsoft.com/registrar/prod/V2/registrations";
 
 /// What the socket delivers.
 #[derive(Debug)]
@@ -66,8 +69,9 @@ async fn session(client: &Client, tx: &UnboundedSender<Push>) -> Result<()> {
     let epid = uuid::Uuid::new_v4().to_string();
     let tc = json!({"cv": "2026.47.01.1", "ua": "SkypeSpaces", "hr": "", "v": CLIENT_VERSION}).to_string();
     let url = format!(
-        "{CONNECT_URL}?tc={}&timeout=40&epid={epid}&ccid=&dom=teams.live.com&cor_id={}&con_num={}_0",
+        "{CONNECT_URL}?tc={}&timeout=40&epid={epid}&ccid=&dom={}&cor_id={}&con_num={}_0",
         encode_query(&tc),
+        client.kind.origin().trim_start_matches("https://"),
         uuid::Uuid::new_v4(),
         chrono::Utc::now().timestamp_millis()
     );
@@ -160,7 +164,14 @@ async fn session(client: &Client, tx: &UnboundedSender<Push>) -> Result<()> {
 /// to the socket at `surl`, as the web client's worker registers.
 async fn register(client: &Client, surl: &str) -> Result<()> {
     let session = client.session().await?;
-    for (template, product) in [("TeamsCDLWebWorker_2.6", Some("TFL")), ("TeamsCDLWebWorker_2.3", None)] {
+    let (registrar, templates): (&str, &[(&str, Option<&str>)]) = match client.kind {
+        crate::auth::Kind::Personal => (
+            PERSONAL_REGISTRAR,
+            &[("TeamsCDLWebWorker_2.6", Some("TFL")), ("TeamsCDLWebWorker_2.3", None)],
+        ),
+        crate::auth::Kind::Work => (WORK_REGISTRAR, &[("TeamsCDLWebWorker_1.9", None)]),
+    };
+    for &(template, product) in templates {
         let mut description = json!({
             "appId": "TeamsCDLWebWorker",
             "aesKey": "",
@@ -180,7 +191,7 @@ async fn register(client: &Client, surl: &str) -> Result<()> {
         });
         let response = client
             .http
-            .post(REGISTRAR_URL)
+            .post(registrar)
             .header("x-skypetoken", &session.skype_token.value)
             .header("authentication", format!("skypetoken={}", session.skype_token.value))
             .json(&body)

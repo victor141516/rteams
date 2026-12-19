@@ -130,8 +130,7 @@ pub fn show_new(ui: &mut Ui, state: &mut State) {
                     ui.painter().rect_filled(rect.shrink(2.0), CornerRadius::same(4), theme::ROW_SELECTED);
                 }
                 let face = Rect::from_center_size(pos2(rect.left() + 30.0, rect.center().y), vec2(34.0, 34.0));
-                let url = crate::teams::api::picture_url(&user.mri, &user.display_name, user.image_uri.as_deref());
-                widgets::paint_avatar(ui, face, Some(&url), &user.mri, &user.display_name);
+                widgets::paint_avatar(ui, face, state.picture_of(user).as_deref(), &user.mri, &user.display_name);
                 ui.painter().text(
                     pos2(rect.left() + 58.0, rect.center().y),
                     Align2::LEFT_CENTER,

@@ -7,24 +7,22 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
-use crate::auth::{self, Account, Session, Token};
+use crate::auth::{self, Account, Kind, Service, Session, Token};
 use crate::model::{Chat, Message, User};
-
-/// The address Teams' web client calls from; the pictures' cookie is only
-/// handed to it.
-const ORIGIN: &str = "https://teams.live.com";
-const CSA: &str = "https://teams.live.com/api/csa/api/v3/teams/users/me";
 
 #[derive(Clone)]
 pub struct Client {
     pub http: reqwest::Client,
+    /// Which Teams the account is in.
+    pub kind: Kind,
     inner: Arc<Mutex<Tokens>>,
 }
 
 struct Tokens {
     account: Account,
     session: Option<Session>,
-    middle_tier: Option<Token>,
+    /// Access tokens to the services that take them.
+    access: std::collections::HashMap<Service, Token>,
     /// The Favorites folder and the folders' version, which every change
     /// to them names.
     favorites: Option<(String, i64)>,
@@ -73,10 +71,11 @@ impl Client {
     pub fn new(account: Account) -> Self {
         Self {
             http: auth::http(),
+            kind: account.kind,
             inner: Arc::new(Mutex::new(Tokens {
                 account,
                 session: None,
-                middle_tier: None,
+                access: std::collections::HashMap::new(),
                 favorites: None,
             })),
         }
@@ -93,8 +92,8 @@ impl Client {
         if let Some(session) = tokens.session.as_ref().filter(|s| s.skype_token.fresh()) {
             return Ok(session.clone());
         }
-        let access = auth::access_token(&self.http, &mut tokens.account, auth::SKYPE_SCOPE).await?;
-        let session = auth::session(&self.http, &access).await?;
+        let access = auth::access_token(&self.http, &mut tokens.account, Service::Skype).await?;
+        let session = auth::session(&self.http, self.kind, &access).await?;
         if tokens.account.sign_in_name.is_empty() {
             tokens.account.sign_in_name = session.sign_in_name.clone();
         }
@@ -107,15 +106,41 @@ impl Client {
         self.inner.lock().await.session = None;
     }
 
-    async fn middle_tier_token(&self) -> Result<String> {
+    /// An access token to `service`, renewed when it is about to expire.
+    async fn token(&self, service: Service) -> Result<String> {
         let mut tokens = self.inner.lock().await;
-        if let Some(token) = tokens.middle_tier.as_ref().filter(|t| t.fresh()) {
+        if let Some(token) = tokens.access.get(&service).filter(|t| t.fresh()) {
             return Ok(token.value.clone());
         }
-        let token = auth::access_token(&self.http, &mut tokens.account, auth::MIDDLE_TIER_SCOPE).await?;
+        let token = auth::access_token(&self.http, &mut tokens.account, service).await?;
         let value = token.value.clone();
-        tokens.middle_tier = Some(token);
+        tokens.access.insert(service, token);
         Ok(value)
+    }
+
+    pub async fn middle_tier_token(&self) -> Result<String> {
+        self.token(Service::MiddleTier).await
+    }
+
+    /// The headers the chat service aggregator takes: the Skype token and
+    /// Teams' product for personal accounts, its own token for work ones.
+    async fn aggregator(&self, request: reqwest::RequestBuilder) -> Result<reqwest::RequestBuilder> {
+        let session = self.session().await?;
+        let request = request.header("x-skypetoken", &session.skype_token.value);
+        Ok(match self.kind {
+            Kind::Personal => request
+                .header("ms-ic3-product", "tfl")
+                .header("ms-ic3-additional-product", "Sfl"),
+            Kind::Work => request.bearer_auth(self.token(Service::Aggregator).await?),
+        })
+    }
+
+    /// The chat service aggregator's address for your chats (`/users/me`).
+    fn aggregator_url(&self, session: &Session, version: &str) -> String {
+        match self.kind {
+            Kind::Personal => format!("https://teams.live.com/api/csa/api/{version}/teams/users/me"),
+            Kind::Work => format!("{}/api/{version}/teams/users/me", session.aggregator),
+        }
     }
 
     // --- The chat service
@@ -130,9 +155,12 @@ impl Client {
         let mut request = self
             .http
             .request(method, &url)
-            .header("authentication", format!("skypetoken={}", session.skype_token.value))
-            .header("ms-ic3-product", "tfl")
-            .header("ms-ic3-additional-product", "Sfl");
+            .header("authentication", format!("skypetoken={}", session.skype_token.value));
+        if self.kind == Kind::Personal {
+            request = request
+                .header("ms-ic3-product", "tfl")
+                .header("ms-ic3-additional-product", "Sfl");
+        }
         if let Some(body) = body {
             request = request.json(&body);
         }
@@ -151,12 +179,15 @@ impl Client {
     /// Your chats and their folders, from the chat service aggregator.
     pub async fn chats(&self) -> Result<(Vec<Chat>, Vec<String>)> {
         let session = self.session().await?;
+        // Work accounts' aggregator answers in its first version.
+        let version = if self.kind == Kind::Personal { "v3" } else { "v1" };
+        let url = format!(
+            "{}?isPrefetch=false&enableMembershipSummary=true",
+            self.aggregator_url(&session, version)
+        );
         let body: Value = self
-            .http
-            .get(format!("{CSA}?isPrefetch=false&enableMembershipSummary=true"))
-            .header("x-skypetoken", &session.skype_token.value)
-            .header("ms-ic3-product", "tfl")
-            .header("ms-ic3-additional-product", "Sfl")
+            .aggregator(self.http.get(url))
+            .await?
             .send()
             .await?
             .error_for_status()?
@@ -205,12 +236,13 @@ impl Client {
             "supportsSliceItems": false,
             "actions": [{"action": if add { "AddItem" } else { "RemoveItem" }, "folderId": folder, "itemId": chat}],
         });
+        let url = format!(
+            "{}/conversationFolders?supportsAdditionalSystemGeneratedFolders=true",
+            self.aggregator_url(&session, "v1")
+        );
         let answer: Value = self
-            .http
-            .post("https://teams.live.com/api/csa/api/v1/teams/users/me/conversationFolders?supportsAdditionalSystemGeneratedFolders=true")
-            .header("x-skypetoken", &session.skype_token.value)
-            .header("ms-ic3-product", "tfl")
-            .header("ms-ic3-additional-product", "Sfl")
+            .aggregator(self.http.post(url))
+            .await?
             .json(&body)
             .send()
             .await?
@@ -240,7 +272,7 @@ impl Client {
         let session = self.session().await?;
         let info: Value = self
             .http
-            .get(reqwest::Url::parse_with_params(&format!("{URLP}/v1/url/info"), [("url", url)])?)
+            .get(reqwest::Url::parse_with_params(&format!("{}/v1/url/info", session.link_previews), [("url", url)])?)
             .header(reqwest::header::AUTHORIZATION, format!("skype_token {}", session.skype_token.value))
             .header("x-ms-client-version", super::CLIENT_VERSION)
             .send()
@@ -302,9 +334,15 @@ impl Client {
     /// chat for the same two people every time.
     pub async fn create_chat(&self, me: &str, mri: &str) -> Result<String> {
         let session = self.session().await?;
+        // Work accounts ask for a unique roster instead, which personal
+        // accounts are refused.
+        let properties = match self.kind {
+            Kind::Personal => json!({"threadType": "chat", "isStickyThread": "true"}),
+            Kind::Work => json!({"threadType": "chat", "chatFilesIndexId": "2", "fixedRoster": "true", "uniquerosterthread": "true"}),
+        };
         let body = json!({
             "members": [{"id": me, "role": "Admin"}, {"id": mri, "role": "Admin"}],
-            "properties": {"threadType": "chat", "isStickyThread": "true"},
+            "properties": properties,
         });
         let response = self
             .http
@@ -335,7 +373,7 @@ impl Client {
         let auth = format!("skype_token {}", session.skype_token.value);
         let created: Value = self
             .http
-            .post(format!("{AMS}/v1/objects/"))
+            .post(format!("{}/v1/objects/", session.media))
             .header(reqwest::header::AUTHORIZATION, &auth)
             .header("x-ms-client-version", super::CLIENT_VERSION)
             .header("x-ams-post-sharing-mode", "Attached")
@@ -352,7 +390,7 @@ impl Client {
             .await?;
         let id = created["id"].as_str().context("no object id")?.to_owned();
         self.http
-            .put(format!("{AMS}/v1/objects/{id}/content/imgpsh"))
+            .put(format!("{}/v1/objects/{id}/content/imgpsh", session.media))
             .header(reqwest::header::AUTHORIZATION, &auth)
             .header("x-ms-client-version", super::CLIENT_VERSION)
             .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
@@ -360,7 +398,7 @@ impl Client {
             .send()
             .await?
             .error_for_status()?;
-        let url = format!("{AMS}/v1/objects/{id}/views/imgo");
+        let url = format!("{}/v1/objects/{id}/views/imgo", session.media);
         Ok((id, url))
     }
 
@@ -510,6 +548,9 @@ impl Client {
     /// Your own profile.
     pub async fn my_profile(&self) -> Result<User> {
         let session = self.session().await?;
+        if self.kind == Kind::Work {
+            return self.user(&format!("8:{}", session.skype_id)).await;
+        }
         let token = self.middle_tier_token().await?;
         let body: Value = self
             .http
@@ -532,6 +573,31 @@ impl Client {
     pub async fn search_users(&self, query: &str) -> Result<Vec<User>> {
         let session = self.session().await?;
         let token = self.middle_tier_token().await?;
+        if self.kind == Kind::Work {
+            // The organization's directory: the words go as the body.
+            let body: Value = self
+                .http
+                .post(format!(
+                    "{}/beta/users/searchV2?includeDLs=false&includeBots=false&enableGuest=true&source=newChat&skypeTeamsInfo=true",
+                    session.middle_tier
+                ))
+                .bearer_auth(token)
+                .header("x-skypetoken", &session.skype_token.value)
+                .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                .body(query.to_owned())
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            return Ok(["value", "results", "values"]
+                .iter()
+                .find_map(|key| body[*key].as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(User::from_profile)
+                .collect());
+        }
         let body: Value = self
             .http
             .post(format!("{}/beta/users/searchUsers?ggEnabled=true&resultCount=20", session.middle_tier))
@@ -556,14 +622,27 @@ impl Client {
     /// The availability of each of `mris`.
     pub async fn presence(&self, mris: &[String]) -> Result<Vec<(String, Presence)>> {
         let session = self.session().await?;
-        let token = self.middle_tier_token().await?;
-        let body: Vec<Value> = mris.iter().map(|mri| json!({"mri": mri, "source": "ups"})).collect();
-        let answer: Value = self
-            .http
-            .post("https://teams.live.com/ups/global/v1/presence/getpresence/")
-            .bearer_auth(token)
+        let body: Vec<Value> = mris
+            .iter()
+            .map(|mri| match self.kind {
+                Kind::Personal => json!({"mri": mri, "source": "ups"}),
+                Kind::Work => json!({"mri": mri}),
+            })
+            .collect();
+        let request = match self.kind {
+            Kind::Personal => self
+                .http
+                .post("https://teams.live.com/ups/global/v1/presence/getpresence/")
+                .bearer_auth(self.middle_tier_token().await?)
+                .header("x-ms-client-consumer-type", "teams4life"),
+            Kind::Work => self
+                .http
+                .post("https://presence.teams.microsoft.com/v1/presence/getpresence/")
+                .bearer_auth(self.token(Service::Presence).await?)
+                .header("x-ms-client-version", super::CLIENT_VERSION),
+        };
+        let answer: Value = request
             .header("x-skypetoken", &session.skype_token.value)
-            .header("x-ms-client-consumer-type", "teams4life")
             .json(&body)
             .send()
             .await?
@@ -613,7 +692,7 @@ impl Client {
             .bearer_auth(token)
             .header("x-skypetoken", &session.skype_token.value)
             .header("x-ms-client-type", "web")
-            .header("origin", ORIGIN)
+            .header("origin", self.kind.origin())
             .header("content-type", "application/x-www-form-urlencoded")
             .body("")
             .send()
@@ -634,10 +713,6 @@ impl Client {
     }
 }
 
-/// The media service holding images sent in chats.
-const AMS: &str = "https://experimental-api.asm.skype.com";
-/// Teams' link preview service.
-const URLP: &str = "https://urlp.asm.skype.com";
 /// How long a message waits for its link's preview.
 const PREVIEW_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
@@ -666,11 +741,12 @@ pub fn encode(segment: &str) -> String {
 }
 
 /// The picture of someone, as Teams' web client asks for it: the one they
-/// set (`image_uri`), or one with their initials when they have none.
-pub fn picture_url(mri: &str, name: &str, image_uri: Option<&str>) -> String {
+/// set (`image_uri`), or one with their initials when they have none, on
+/// the middle tier at `middle_tier`.
+pub fn picture_url(middle_tier: &str, mri: &str, name: &str, image_uri: Option<&str>) -> String {
     let image = image_uri.map(|uri| format!("&imageUri={}", query(uri))).unwrap_or_default();
     format!(
-        "{ORIGIN}/api/mt/beta/users/{}/profilepicturev2?displayname={}{image}&size=HR96x96",
+        "{middle_tier}/beta/users/{}/profilepicturev2?displayname={}{image}&size=HR96x96",
         encode(mri),
         query(name)
     )

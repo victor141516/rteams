@@ -73,9 +73,8 @@ pub enum Event {
     Activity(Vec<Activity>),
     /// A new entry of the Activity feed, live.
     ActivityItem(Activity),
-    /// What pictures load with: the middle tier's cookie and the Skype
-    /// token.
-    ImageAuth { cookie: String, skype_token: String },
+    /// What pictures load with, renewed before it expires.
+    ImageAuth(crate::images::ImageAuth),
     /// The push socket is up (`true`) or reconnecting.
     Live(bool),
     /// The refresh token was rotated: save it.
@@ -145,12 +144,13 @@ async fn run(client: Client, mut commands: UnboundedReceiver<Command>, emit: Emi
         let client = client.clone();
         let emit = emit.clone();
         tokio::spawn(async move {
-            match (client.picture_cookie().await, client.session().await) {
-                (Ok(cookie), Ok(session)) => emit.send(Event::ImageAuth {
-                    cookie,
-                    skype_token: session.skype_token.value,
-                }),
-                (Err(error), _) | (_, Err(error)) => log::warn!("picture cookie: {error:#}"),
+            loop {
+                match image_auth(&client).await {
+                    Ok(auth) => emit.send(Event::ImageAuth(auth)),
+                    Err(error) => log::warn!("picture credentials: {error:#}"),
+                }
+                // The middle tier's token lasts about an hour.
+                tokio::time::sleep(std::time::Duration::from_secs(45 * 60)).await;
             }
         });
     }
@@ -184,6 +184,26 @@ async fn run(client: Client, mut commands: UnboundedReceiver<Command>, emit: Emi
             emit.send(Event::Account(account));
         }
     }
+}
+
+/// What pictures load with: the middle tier's cookie where it hands one
+/// out (personal accounts), its token otherwise.
+async fn image_auth(client: &Client) -> anyhow::Result<crate::images::ImageAuth> {
+    let session = client.session().await?;
+    let cookie = match client.picture_cookie().await {
+        Ok(cookie) => Some(cookie),
+        Err(error) => {
+            log::debug!("picture cookie: {error:#}");
+            None
+        }
+    };
+    Ok(crate::images::ImageAuth {
+        middle_tier: session.middle_tier,
+        origin: client.kind.origin().to_owned(),
+        cookie,
+        bearer: client.middle_tier_token().await?,
+        skype_token: session.skype_token.value,
+    })
 }
 
 async fn start(client: &Client) -> anyhow::Result<(User, Vec<Chat>, Vec<String>)> {
@@ -402,7 +422,7 @@ fn handle_push(push: Push, me: &str, emit: &Emit) {
 
 /// Starts signing in: a device code to show, and a task that waits for the
 /// person to approve it in the browser.
-pub fn start_sign_in(runtime: &tokio::runtime::Handle, ctx: egui::Context) -> mpsc::Receiver<SignIn> {
+pub fn start_sign_in(runtime: &tokio::runtime::Handle, ctx: egui::Context, kind: auth::Kind) -> mpsc::Receiver<SignIn> {
     let (tx, rx) = mpsc::channel();
     runtime.spawn(async move {
         let http = auth::http();
@@ -410,7 +430,7 @@ pub fn start_sign_in(runtime: &tokio::runtime::Handle, ctx: egui::Context) -> mp
             let _ = tx.send(step);
             ctx.request_repaint();
         };
-        let code = match auth::start_device_code(&http).await {
+        let code = match auth::start_device_code(&http, kind).await {
             Ok(code) => code,
             Err(error) => {
                 send(SignIn::Failed(format!("{error:#}")));

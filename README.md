@@ -16,8 +16,10 @@
 
 The official app is a browser in disguise. rteams draws Teams' chat itself
 with [egui](https://www.egui.rs), speaks the same services as
-teams.live.com, and opens in a blink. It is for **personal Microsoft
-accounts** (Teams free / Teams for home).
+teams.live.com, and opens in a blink. It is made for **personal Microsoft
+accounts** (Teams free / Teams for home); **work and school accounts**
+(teams.microsoft.com) can sign in too, but that side is new and has not
+been tried against a real organization yet.
 
 ## Features
 
@@ -48,11 +50,13 @@ release workflow: pushing a `v*` tag publishes them on GitHub Releases.
 
 ## Signing In
 
-Press **Sign in** and rteams opens microsoft.com/link in your browser with a
+Press **Sign in with a personal account** (or **with a work or school
+account**) and rteams opens Microsoft's sign-in page in your browser with a
 code to type there: Microsoft's own sign-in, so passwords, passkeys and
 two-step verification all work. rteams signs in as Teams' own native apps
 do (the OAuth device code flow for the Teams client), so the browser stays
-signed in on its own.
+signed in on its own. An organization can block this kind of sign-in with
+its conditional access rules; then only its admins can let rteams in.
 
 Only the refresh token is kept, in your config folder:
 

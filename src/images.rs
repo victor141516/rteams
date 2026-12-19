@@ -1,7 +1,8 @@
 //! Remote pictures (people's pictures, images in messages) as an egui
 //! bytes loader: `egui::Image::new("https://...")` fetches on first use.
-//! Teams' pictures load with the middle tier's cookie and the images people
-//! send with the Skype token, each only on its own hosts.
+//! Teams' pictures load from the middle tier (with its cookie, or its
+//! token where there is no cookie) and the images people send with the
+//! Skype token, each only on its own hosts.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -21,10 +22,28 @@ pub struct RemoteImages {
 
 #[derive(Default)]
 struct Credentials {
-    /// For `teams.live.com/api/mt/…` (pictures of people).
+    /// Where pictures of people are (the middle tier), and the page they
+    /// load from.
+    middle_tier: Option<String>,
+    origin: String,
     cookie: Option<String>,
-    /// For the media service (`*.asm.skype.com`) holding sent images.
+    /// The middle tier's token, without a cookie.
+    bearer: String,
+    /// For the media service (`*.asm.skype.com`) holding sent images, and
+    /// the middle tier along with its token.
     skype_token: Option<String>,
+}
+
+/// What pictures load with, as the backend gets it.
+#[derive(Debug)]
+pub struct ImageAuth {
+    pub middle_tier: String,
+    /// Teams' web client's address.
+    pub origin: String,
+    /// The middle tier's pictures cookie, where it hands one out.
+    pub cookie: Option<String>,
+    pub bearer: String,
+    pub skype_token: String,
 }
 
 struct Inner {
@@ -48,10 +67,13 @@ impl RemoteImages {
 
     /// The credentials pictures load with; pictures that failed for want
     /// of them are tried again.
-    pub fn set_credentials(&self, cookie: String, skype_token: String) {
+    pub fn set_credentials(&self, auth: ImageAuth) {
         *self.inner.credentials.lock().expect("credentials") = Credentials {
-            cookie: Some(cookie),
-            skype_token: Some(skype_token),
+            middle_tier: Some(auth.middle_tier),
+            origin: auth.origin,
+            cookie: auth.cookie,
+            bearer: auth.bearer,
+            skype_token: Some(auth.skype_token),
         };
         self.inner
             .cache
@@ -71,21 +93,28 @@ impl RemoteImages {
 
     /// Whether pictures of people can load yet.
     pub fn ready(&self) -> bool {
-        self.inner.credentials.lock().expect("credentials").cookie.is_some()
+        self.inner.credentials.lock().expect("credentials").middle_tier.is_some()
     }
 
     fn headers_for(&self, url: &str) -> Vec<(reqwest::header::HeaderName, String)> {
         let host = url.trim_start_matches("https://").split('/').next().unwrap_or_default();
         let credentials = self.inner.credentials.lock().expect("credentials");
         let mut headers = Vec::new();
-        if host == "teams.live.com"
-            && url.contains("/api/mt/")
-            && let Some(cookie) = &credentials.cookie
-        {
-            // The cookie only counts coming from Teams' page.
-            headers.push((reqwest::header::COOKIE, cookie.clone()));
-            headers.push((reqwest::header::ORIGIN, "https://teams.live.com".into()));
-            headers.push((reqwest::header::REFERER, "https://teams.live.com/v2/".into()));
+        if credentials.middle_tier.as_ref().is_some_and(|middle_tier| url.starts_with(middle_tier.as_str())) {
+            match &credentials.cookie {
+                Some(cookie) => {
+                    // The cookie only counts coming from Teams' page.
+                    headers.push((reqwest::header::COOKIE, cookie.clone()));
+                    headers.push((reqwest::header::ORIGIN, credentials.origin.clone()));
+                    headers.push((reqwest::header::REFERER, format!("{}/v2/", credentials.origin)));
+                }
+                None => {
+                    headers.push((reqwest::header::AUTHORIZATION, format!("Bearer {}", credentials.bearer)));
+                    if let Some(token) = &credentials.skype_token {
+                        headers.push((reqwest::header::HeaderName::from_static("x-skypetoken"), token.clone()));
+                    }
+                }
+            }
         }
         if host.ends_with(".asm.skype.com")
             && let Some(token) = &credentials.skype_token

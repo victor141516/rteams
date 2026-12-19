@@ -21,7 +21,8 @@ pub struct Login {
 }
 
 pub enum AppAction {
-    StartSignIn,
+    /// Signs in with a personal account, or a work or school one.
+    StartSignIn(auth::Kind),
     SignOut,
     /// The desktop's window frame (`true`) or rteams' top bar as the title
     /// bar, saved for the next launches.
@@ -65,12 +66,12 @@ impl App {
     pub fn apply(&mut self, actions: Vec<AppAction>, ctx: &egui::Context) {
         for action in actions {
             match action {
-                AppAction::StartSignIn => {
+                AppAction::StartSignIn(kind) => {
                     let login = self.login.get_or_insert_with(Login::default);
                     login.error = None;
                     login.code = None;
                     login.opened = false;
-                    login.waiting = Some(backend::start_sign_in(self.runtime.handle(), ctx.clone()));
+                    login.waiting = Some(backend::start_sign_in(self.runtime.handle(), ctx.clone(), kind));
                 }
                 AppAction::SignOut => {
                     if let Err(error) = auth::remove() {

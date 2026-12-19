@@ -1,7 +1,8 @@
-//! Signing in with a personal Microsoft account, as Teams' own native
-//! clients do: the OAuth device code flow against the consumers tenant with
-//! the Teams (personal) client id, then refresh tokens for each service and
-//! the Skype token the chat service takes.
+//! Signing in as Teams' own native clients do: the OAuth device code flow
+//! with the Teams client id (Teams for personal accounts against the
+//! consumers tenant, or Teams for work and school against the
+//! organizations one), then refresh tokens for each service and the Skype
+//! token the chat service takes.
 //!
 //! Only the refresh token is kept, in `account.json` in the config folder.
 
@@ -12,20 +13,82 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Microsoft Teams (personal), the client id of Teams' own native apps.
-const CLIENT_ID: &str = "8ec6bc83-69c8-4392-8f08-b3c986009232";
-const DEVICE_CODE_URL: &str = "https://login.microsoftonline.com/consumers/oauth2/v2.0/devicecode";
-const TOKEN_URL: &str = "https://login.microsoftonline.com/consumers/oauth2/v2.0/token";
-const AUTHZ_URL: &str = "https://teams.live.com/api/auth/v1.0/authz/consumer";
-
-/// The scope the device code is asked for.
-const SIGN_IN_SCOPE: &str = "service::api.fl.teams.microsoft.com::MBI_SSL openid profile offline_access";
-/// The token `authz/consumer` exchanges for a Skype token.
-pub const SKYPE_SCOPE: &str = "service::api.fl.spaces.skype.com::MBI_SSL openid profile offline_access";
-/// Teams' middle tier: profiles and the pictures' cookie.
-pub const MIDDLE_TIER_SCOPE: &str = "https://mtsvc.fl.teams.microsoft.com/teams.mt.readwrite openid profile offline_access";
-
 pub const USER_AGENT: &str = concat!("rteams/", env!("CARGO_PKG_VERSION"));
+
+/// Which Teams the account is in: Teams for personal accounts
+/// (teams.live.com) or Teams for work and school (teams.microsoft.com).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    #[default]
+    Personal,
+    Work,
+}
+
+/// A service an access token is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Service {
+    /// What the authorization service exchanges for a Skype token.
+    Skype,
+    /// The middle tier: profiles, people search and the pictures.
+    MiddleTier,
+    /// The chat service aggregator (the chat list), for work accounts.
+    Aggregator,
+    /// The presence service, for work accounts.
+    Presence,
+}
+
+impl Kind {
+    /// The client id of Teams' own native apps.
+    fn client_id(self) -> &'static str {
+        match self {
+            Self::Personal => "8ec6bc83-69c8-4392-8f08-b3c986009232",
+            Self::Work => "1fec8e78-bce4-4aaf-ab1b-5451cc387264",
+        }
+    }
+
+    fn authority(self) -> &'static str {
+        match self {
+            Self::Personal => "https://login.microsoftonline.com/consumers/oauth2/v2.0",
+            Self::Work => "https://login.microsoftonline.com/organizations/oauth2/v2.0",
+        }
+    }
+
+    /// The scope the device code is asked for.
+    fn sign_in_scope(self) -> &'static str {
+        match self {
+            Self::Personal => "service::api.fl.teams.microsoft.com::MBI_SSL openid profile offline_access",
+            Self::Work => "https://api.spaces.skype.com/.default openid profile offline_access",
+        }
+    }
+
+    pub fn scope(self, service: Service) -> &'static str {
+        match (self, service) {
+            (Self::Personal, Service::Skype) => "service::api.fl.spaces.skype.com::MBI_SSL openid profile offline_access",
+            (Self::Personal, _) => "https://mtsvc.fl.teams.microsoft.com/teams.mt.readwrite openid profile offline_access",
+            (Self::Work, Service::Skype | Service::MiddleTier) => {
+                "https://api.spaces.skype.com/.default openid profile offline_access"
+            }
+            (Self::Work, Service::Aggregator) => "https://chatsvcagg.teams.microsoft.com/.default openid profile offline_access",
+            (Self::Work, Service::Presence) => "https://presence.teams.microsoft.com/.default openid profile offline_access",
+        }
+    }
+
+    fn authz_url(self) -> &'static str {
+        match self {
+            Self::Personal => "https://teams.live.com/api/auth/v1.0/authz/consumer",
+            Self::Work => "https://teams.microsoft.com/api/authsvc/v1.0/authz",
+        }
+    }
+
+    /// The address Teams' web client runs at.
+    pub fn origin(self) -> &'static str {
+        match self {
+            Self::Personal => "https://teams.live.com",
+            Self::Work => "https://teams.microsoft.com",
+        }
+    }
+}
 
 /// The signed-in account, as saved between launches.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -34,6 +97,8 @@ pub struct Account {
     /// The Microsoft account's sign-in name (an email or phone number).
     #[serde(default)]
     pub sign_in_name: String,
+    #[serde(default)]
+    pub kind: Kind,
 }
 
 pub fn config_dir() -> PathBuf {
@@ -79,14 +144,15 @@ pub struct DeviceCode {
     pub user_code: String,
     pub verification_uri: String,
     device_code: String,
+    kind: Kind,
     interval: Duration,
     pub expires: Instant,
 }
 
-pub async fn start_device_code(http: &reqwest::Client) -> Result<DeviceCode> {
+pub async fn start_device_code(http: &reqwest::Client, kind: Kind) -> Result<DeviceCode> {
     let body: Value = http
-        .post(DEVICE_CODE_URL)
-        .form(&[("client_id", CLIENT_ID), ("scope", SIGN_IN_SCOPE)])
+        .post(format!("{}/devicecode", kind.authority()))
+        .form(&[("client_id", kind.client_id()), ("scope", kind.sign_in_scope())])
         .send()
         .await?
         .json()
@@ -96,6 +162,7 @@ pub async fn start_device_code(http: &reqwest::Client) -> Result<DeviceCode> {
         user_code: field("user_code")?,
         verification_uri: field("verification_uri")?,
         device_code: field("device_code")?,
+        kind,
         interval: Duration::from_secs(body["interval"].as_u64().unwrap_or(5)),
         expires: Instant::now() + Duration::from_secs(body["expires_in"].as_u64().unwrap_or(900)),
     })
@@ -111,9 +178,9 @@ pub async fn finish_device_code(http: &reqwest::Client, code: &DeviceCode) -> Re
         }
         tokio::time::sleep(interval).await;
         let body: Value = http
-            .post(TOKEN_URL)
+            .post(format!("{}/token", code.kind.authority()))
             .form(&[
-                ("client_id", CLIENT_ID),
+                ("client_id", code.kind.client_id()),
                 ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
                 ("device_code", code.device_code.as_str()),
             ])
@@ -130,6 +197,7 @@ pub async fn finish_device_code(http: &reqwest::Client, code: &DeviceCode) -> Re
                 return Ok(Account {
                     refresh_token,
                     sign_in_name: String::new(),
+                    kind: code.kind,
                 });
             }
             Some("authorization_pending") => {}
@@ -161,16 +229,16 @@ impl Token {
     }
 }
 
-/// Exchanges the refresh token for an access token to `scope`. Microsoft
+/// Exchanges the refresh token for an access token to `service`. Microsoft
 /// may rotate the refresh token: the new one replaces it in `account`.
-pub async fn access_token(http: &reqwest::Client, account: &mut Account, scope: &str) -> Result<Token> {
+pub async fn access_token(http: &reqwest::Client, account: &mut Account, service: Service) -> Result<Token> {
     let body: Value = http
-        .post(TOKEN_URL)
+        .post(format!("{}/token", account.kind.authority()))
         .form(&[
-            ("client_id", CLIENT_ID),
+            ("client_id", account.kind.client_id()),
             ("grant_type", "refresh_token"),
             ("refresh_token", account.refresh_token.as_str()),
-            ("scope", scope),
+            ("scope", account.kind.scope(service)),
         ])
         .send()
         .await?
@@ -213,11 +281,17 @@ pub struct Session {
     pub chat_service: String,
     /// The middle tier (profiles, pictures).
     pub middle_tier: String,
+    /// The media service images are uploaded to.
+    pub media: String,
+    /// The link preview service.
+    pub link_previews: String,
+    /// The chat service aggregator (the chat list) for work accounts.
+    pub aggregator: String,
 }
 
-pub async fn session(http: &reqwest::Client, skype_access: &Token) -> Result<Session> {
+pub async fn session(http: &reqwest::Client, kind: Kind, skype_access: &Token) -> Result<Session> {
     let response = http
-        .post(AUTHZ_URL)
+        .post(kind.authz_url())
         .bearer_auth(&skype_access.value)
         .header("ms-teams-authz-type", "ExplicitLogin")
         .json(&serde_json::json!({}))
@@ -226,25 +300,60 @@ pub async fn session(http: &reqwest::Client, skype_access: &Token) -> Result<Ses
     let status = response.status();
     let body: Value = response.json().await.unwrap_or_default();
     if !status.is_success() {
-        bail!("authz {status}: {}", body["status"]["text"].as_str().unwrap_or_default());
-    }
-    let skype = &body["skypeToken"];
-    let regions = &body["regionGtms"];
-    let url = |name: &str, fallback: &str| {
-        regions[name]
+        // Work accounts: `{"errorCode": "UserLicenseNotPresentForbidden",
+        // "message": "…"}`; personal ones: `{"status": {"text": "…"}}`.
+        let reason = body["status"]["text"]
             .as_str()
+            .or_else(|| body["message"].as_str())
+            .unwrap_or_default();
+        bail!("Teams turned the sign-in down ({status}): {reason}");
+    }
+    // Personal accounts get `skypeToken.skypetoken`, work ones
+    // `tokens.skypeToken`.
+    let (token, expires_in) = match body["skypeToken"]["skypetoken"].as_str() {
+        Some(token) => (token, body["skypeToken"]["expiresIn"].as_u64()),
+        None => (
+            body["tokens"]["skypeToken"].as_str().context("no Skype token")?,
+            body["tokens"]["expiresIn"].as_u64(),
+        ),
+    };
+    let skype_id = match body["skypeToken"]["skypeid"].as_str() {
+        Some(id) => id.to_owned(),
+        None => token_claim(token, "skypeid").context("no Skype id in the token")?,
+    };
+    let regions = &body["regionGtms"];
+    let url = |names: &[&str], fallback: &str| {
+        names
+            .iter()
+            .find_map(|name| regions[*name].as_str())
             .unwrap_or(fallback)
             .trim_end_matches('/')
             .to_owned()
     };
+    let origin = kind.origin();
     Ok(Session {
         skype_token: Token {
-            value: skype["skypetoken"].as_str().context("no Skype token")?.to_owned(),
-            expires: Instant::now() + Duration::from_secs(skype["expiresIn"].as_u64().unwrap_or(86_000)),
+            value: token.to_owned(),
+            expires: Instant::now() + Duration::from_secs(expires_in.unwrap_or(86_000)),
         },
-        skype_id: skype["skypeid"].as_str().unwrap_or_default().to_owned(),
-        sign_in_name: skype["signinname"].as_str().unwrap_or_default().to_owned(),
-        chat_service: url("chatServiceAfd", "https://teams.live.com/api/chatsvc/consumer"),
-        middle_tier: url("middleTier", "https://teams.live.com/api/mt"),
+        skype_id,
+        sign_in_name: body["skypeToken"]["signinname"].as_str().unwrap_or_default().to_owned(),
+        chat_service: url(&["chatServiceAfd", "chatService"], &format!("{origin}/api/chatsvc/consumer")),
+        middle_tier: url(&["middleTier"], &format!("{origin}/api/mt")),
+        media: url(&["amsV2", "ams"], "https://experimental-api.asm.skype.com"),
+        link_previews: url(&["urlp"], "https://urlp.asm.skype.com"),
+        aggregator: url(&["chatServiceAggregator"], "https://chatsvcagg.teams.microsoft.com"),
     })
+}
+
+/// A claim of a JSON web token, read without checking its signature (the
+/// service that issued it checks it).
+fn token_claim(token: &str, claim: &str) -> Option<String> {
+    use base64::Engine;
+    let payload = token.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload.trim_end_matches('='))
+        .ok()?;
+    let claims: Value = serde_json::from_slice(&bytes).ok()?;
+    claims[claim].as_str().map(str::to_owned)
 }

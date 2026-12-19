@@ -101,6 +101,8 @@ pub struct State {
     /// the chat they go to.
     picked: (std::sync::mpsc::Sender<Picked>, std::sync::mpsc::Receiver<Picked>),
     presence_at: f64,
+    /// The middle tier pictures of people come from.
+    middle_tier: Option<String>,
     /// When you last told the open chat you were typing.
     typing_sent: f64,
     /// Whether the window has the focus (messages arriving in the open
@@ -138,6 +140,7 @@ impl State {
             marked_unread: None,
             picked: std::sync::mpsc::channel(),
             presence_at: f64::NEG_INFINITY,
+            middle_tier: None,
             typing_sent: 0.0,
             focused: true,
             now: 0.0,
@@ -294,7 +297,10 @@ impl State {
                     self.users.insert(user.mri.clone(), user);
                 }
             }
-            Event::ImageAuth { cookie, skype_token } => images.set_credentials(cookie, skype_token),
+            Event::ImageAuth(auth) => {
+                self.middle_tier = Some(auth.middle_tier.clone());
+                images.set_credentials(auth);
+            }
             Event::Live(live) => {
                 if live && !self.live {
                     // Back after a gap: fetch what arrived meanwhile.
@@ -880,8 +886,18 @@ impl State {
     /// Someone's picture, once their profile is here (until then their
     /// initials stand in).
     pub fn picture(&self, mri: &str) -> Option<String> {
-        let user = self.users.get(mri)?;
-        Some(crate::teams::api::picture_url(mri, &user.display_name, user.image_uri.as_deref()))
+        self.picture_of(self.users.get(mri)?)
+    }
+
+    /// The picture of `user`, once the middle tier is known.
+    pub fn picture_of(&self, user: &User) -> Option<String> {
+        let middle_tier = self.middle_tier.as_deref()?;
+        Some(crate::teams::api::picture_url(
+            middle_tier,
+            &user.mri,
+            &user.display_name,
+            user.image_uri.as_deref(),
+        ))
     }
 
     /// A chat's name as the list and the header show it.
